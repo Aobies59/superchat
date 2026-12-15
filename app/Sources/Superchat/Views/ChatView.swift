@@ -38,6 +38,13 @@ struct ChatView: View {
                                        repliedTo: msg.replyTo.flatMap { id in model.messages.first { $0.id == id } },
                                        onReply: { model.replyingTo = msg; composerFocused = true })
                                 .id(msg.id)
+                            if !room.isDm {
+                                let readers = model.readers(of: msg, next: i + 1 < model.messages.count ? model.messages[i + 1] : nil)
+                                if !readers.isEmpty { ReadersRow(readers: readers) }
+                            }
+                        }
+                        if let typing = model.typingText(for: room) {
+                            TypingRow(text: typing).id("typing")
                         }
                     }
                     .padding(.horizontal, 16)
@@ -49,6 +56,11 @@ struct ChatView: View {
                 } action: { _, distance in
                     distanceFromBottom = distance
                     if distance < Self.followThreshold { unseenCount = 0 }
+                }
+                .onChange(of: model.typingText(for: room) != nil) { _, typing in
+                    if typing && distanceFromBottom < Self.followThreshold {
+                        withAnimation { proxy.scrollTo("typing", anchor: .bottom) }
+                    }
                 }
                 .onChange(of: model.messages.last?.id) { old, last in
                     guard let last, old != nil else { return }
@@ -115,6 +127,7 @@ struct ChatView: View {
                     .lineLimit(1...8)
                     .focused($composerFocused)
                     .onSubmit(send)
+                    .onChange(of: draft) { _, text in model.composerChanged(text) }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
                     .background(RoundedRectangle(cornerRadius: 18).fill(.quaternary.opacity(0.6)))
@@ -262,7 +275,14 @@ private struct MessageRow: View {
         switch message.status {
         case "pending": Image(systemName: "clock")
         case "failed": Image(systemName: "exclamationmark.circle.fill").foregroundStyle(.red)
-        default: Image(systemName: "checkmark")
+        default:
+            if message.isMine && model.isRead(message) {
+                // Two overlapping checks: read by the other side.
+                HStack(spacing: -5) { Image(systemName: "checkmark"); Image(systemName: "checkmark") }
+                    .help("Read")
+            } else {
+                Image(systemName: "checkmark")
+            }
         }
     }
 }
@@ -488,6 +508,50 @@ private struct UnresolvedMediaView: View {
 }
 
 /// The round button that jumps back to the newest message, with a count of new ones.
+/// Small avatars of the people who have read up to a message (group chats).
+private struct ReadersRow: View {
+    let readers: [ReadReceipt]
+
+    var body: some View {
+        HStack(spacing: -4) {
+            Spacer()
+            ForEach(readers.prefix(8), id: \.userId) { r in
+                AvatarView(name: r.name, path: r.avatar, size: 14)
+                    .overlay(Circle().stroke(.background, lineWidth: 1))
+            }
+            if readers.count > 8 {
+                Text("+\(readers.count - 8)").font(.caption2).foregroundStyle(.secondary).padding(.leading, 6)
+            }
+        }
+        .help("Read by " + readers.map(\.name).joined(separator: ", "))
+        .padding(.top, 1)
+    }
+}
+
+/// "Alex is typing…" with bouncing dots, under the last message.
+private struct TypingRow: View {
+    let text: String
+
+    var body: some View {
+        HStack(spacing: 6) {
+            TimelineView(.animation(minimumInterval: 0.15)) { ctx in
+                let phase = Int(ctx.date.timeIntervalSinceReferenceDate / 0.3) % 3
+                HStack(spacing: 3) {
+                    ForEach(0..<3) { i in
+                        Circle().frame(width: 5, height: 5).opacity(i == phase ? 0.9 : 0.35)
+                    }
+                }
+            }
+            .padding(.horizontal, 10).padding(.vertical, 9)
+            .background(Capsule().fill(.quaternary.opacity(0.7)))
+            Text(text).font(.caption).foregroundStyle(.secondary)
+        }
+        .foregroundStyle(.secondary)
+        .padding(.top, 4)
+        .transition(.opacity)
+    }
+}
+
 private struct ScrollToBottomButton: View {
     let unseen: Int
     let action: () -> Void

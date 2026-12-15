@@ -33,9 +33,17 @@ final class AppModel {
         didSet {
             guard selectedRoomID != oldValue else { return }
             replyingTo = nil
+            receipts = []
+            stopTyping()
             Task { await loadMessages() }
         }
     }
+    /// Who is typing, per chat.
+    private(set) var typing: [String: [TypingPerson]] = [:]
+    /// Other members' read positions in the open chat.
+    private(set) var receipts: [ReadReceipt] = []
+    private var myTyping: (roomID: String, sentAt: Date)?
+    private var myTypingStop: Task<Void, Never>?
     /// The message the composer is replying to, if any.
     var replyingTo: Message?
     private(set) var messages: [Message] = []
@@ -174,6 +182,9 @@ final class AppModel {
             guard selectedRoomID == roomID else { return }
             messages = page
             hasOlderMessages = page.count == 50
+            if let r: [ReadReceipt] = try? await core.call("room.receipts", ["room_id": roomID]), selectedRoomID == roomID {
+                receipts = r
+            }
             await markRead(roomID)
         } catch { report(error) }
     }
@@ -290,6 +301,7 @@ final class AppModel {
 
     func send(_ text: String, replyTo: String? = nil) async {
         guard let roomID = selectedRoomID else { return }
+        stopTyping()
         var params: [String: Any] = ["room_id": roomID, "text": text]
         if let replyTo { params["reply_to"] = replyTo }
         do { _ = try await core.callRaw("message.send", params) } catch { report(error) }
@@ -330,7 +342,11 @@ final class AppModel {
                 }
             }
         case "messages":
-            for msg in event.messages ?? [] { notifier.consider(msg, in: roomsByID[msg.roomId]) }
+            for msg in event.messages ?? [] {
+                notifier.consider(msg, in: roomsByID[msg.roomId])
+                // A message from someone ends their typing indicator.
+                typing[msg.roomId]?.removeAll { $0.id == msg.sender }
+            }
             guard let roomID = event.roomId, roomID == selectedRoomID else { return }
             var changed = false
             for msg in event.messages ?? [] {
@@ -346,6 +362,10 @@ final class AppModel {
                 // Only counts as read if the window is in front; otherwise it waits until it is.
                 if isLookingAt(roomID) { Task { await markRead(roomID) } }
             }
+        case "typing":
+            if let roomID = event.roomId, let t = event.typing { updateTyping(t, in: roomID) }
+        case "receipts":
+            if let roomID = event.roomId, roomID == selectedRoomID { receipts = event.receipts ?? [] }
         case "timeline_reset":
             if event.roomId == selectedRoomID { Task { await loadMessages() } }
         case "networks":
@@ -355,5 +375,88 @@ final class AppModel {
         default:
             break
         }
+    }
+}
+
+// MARK: - Typing
+
+struct TypingPerson: Identifiable, Equatable {
+    var id: String
+    var name: String
+    var until: Date
+}
+
+extension AppModel {
+    fileprivate func updateTyping(_ t: TypingUpdate, in roomID: String) {
+        var people = typing[roomID] ?? []
+        people.removeAll { $0.id == t.userId }
+        if t.typing {
+            // Networks resend typing while it continues; drop it if they go quiet.
+            let seconds = min(max(t.timeout ?? 6, 3), 30)
+            let until = Date().addingTimeInterval(TimeInterval(seconds))
+            people.append(TypingPerson(id: t.userId, name: t.name ?? "", until: until))
+            Task { [weak self] in
+                try? await Task.sleep(for: .seconds(seconds))
+                self?.typing[roomID]?.removeAll { $0.id == t.userId && $0.until <= Date() }
+            }
+        }
+        typing[roomID] = people.isEmpty ? nil : people
+    }
+
+    /// "Alex is typing…", or nil when nobody is.
+    func typingText(for room: Room) -> String? {
+        guard let people = typing[room.id], !people.isEmpty else { return nil }
+        if room.isDm { return "typing…" }
+        let names = people.map(\.name).filter { !$0.isEmpty }
+        switch names.count {
+        case 0: return "Someone is typing…"
+        case 1: return "\(names[0]) is typing…"
+        case 2: return "\(names[0]) and \(names[1]) are typing…"
+        default: return "Several people are typing…"
+        }
+    }
+
+    /// Called as the composer's text changes: tells the network you're typing, and that you
+    /// stopped once the text is cleared or you pause for a few seconds.
+    func composerChanged(_ text: String) {
+        guard let roomID = selectedRoomID else { return }
+        if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            stopTyping()
+            return
+        }
+        if myTyping?.roomID != roomID || Date().timeIntervalSince(myTyping!.sentAt) > 4 {
+            myTyping = (roomID, Date())
+            sendTyping(true, in: roomID)
+        }
+        myTypingStop?.cancel()
+        myTypingStop = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(6))
+            guard !Task.isCancelled else { return }
+            self?.stopTyping()
+        }
+    }
+
+    func stopTyping() {
+        myTypingStop?.cancel()
+        myTypingStop = nil
+        guard let current = myTyping else { return }
+        myTyping = nil
+        sendTyping(false, in: current.roomID)
+    }
+
+    private func sendTyping(_ on: Bool, in roomID: String) {
+        Task { _ = try? await core.callRaw("room.typing", ["room_id": roomID, "typing": on]) }
+    }
+
+    /// Who has read up to this message (and not past the next one), for the open chat.
+    func readers(of message: Message, next: Message?) -> [ReadReceipt] {
+        receipts.filter { r in
+            r.ts >= message.ts && (next == nil || r.ts < next!.ts)
+        }
+    }
+
+    /// Whether anyone else has read this (sent) message.
+    func isRead(_ message: Message) -> Bool {
+        receipts.contains { $0.ts >= message.ts }
     }
 }

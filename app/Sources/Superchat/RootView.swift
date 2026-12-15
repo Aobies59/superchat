@@ -200,6 +200,7 @@ private struct ChatList: View {
 }
 
 private struct ChatRow: View {
+    @Environment(AppModel.self) private var model
     let room: Room
     /// Marks chats that live outside the inbox (archive, low priority), for search results.
     var showsLocation = false
@@ -222,7 +223,11 @@ private struct ChatRow: View {
                     Text(Self.shortTime(room.lastDate)).font(.caption).foregroundStyle(.secondary)
                 }
                 HStack {
-                    Text(previewText).font(.callout).foregroundStyle(.secondary).lineLimit(2)
+                    if let typing = model.typingText(for: room) {
+                        Text(typing).font(.callout).italic().foregroundStyle(.tint).lineLimit(2)
+                    } else {
+                        Text(previewText).font(.callout).foregroundStyle(.secondary).lineLimit(2)
+                    }
                     Spacer()
                     if room.pinned { Image(systemName: "pin.fill").font(.caption2).foregroundStyle(.secondary) }
                     if room.unread > 0 {

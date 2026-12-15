@@ -507,6 +507,8 @@ func (s *Store) setReceipt(ctx context.Context, roomID id.RoomID, userID id.User
 	if err == nil && userID == Me {
 		_, err = s.DB.Exec(ctx, `UPDATE rooms SET read_ts=MAX(read_ts, $2), marked_unread=0 WHERE room_id=$1`, roomID, ts)
 		s.Hub.RoomChanged(roomID)
+	} else if err == nil {
+		s.Hub.Send(Notification{Type: "receipts", RoomID: roomID})
 	}
 	return err
 }

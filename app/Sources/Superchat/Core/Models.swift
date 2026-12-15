@@ -238,8 +238,28 @@ struct NetworkSync: Decodable, Equatable, Identifiable {
 }
 
 /// The params of a pushed "event" notification.
+/// How far another member of a chat has read (only some networks report this).
+struct ReadReceipt: Decodable, Hashable {
+    var userId: String
+    var name: String
+    var avatar: String?
+    var eventId: String
+    var ts: Int64
+}
+
+/// Someone started or stopped typing in a chat.
+struct TypingUpdate: Decodable {
+    var userId: String
+    var name: String?
+    var typing: Bool
+    /// Seconds the indicator stays without another update.
+    var timeout: Int?
+}
+
 struct CoreEvent: Decodable {
     var type: String
+    var typing: TypingUpdate?
+    var receipts: [ReadReceipt]?
     var sync: SyncStatus?
     var rooms: [Room]?
     var messages: [Message]?

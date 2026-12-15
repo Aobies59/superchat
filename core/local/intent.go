@@ -80,6 +80,8 @@ func (in *Intent) MarkTyping(ctx context.Context, roomID id.RoomID, typingType b
 	in.store().Hub.Send(Notification{Type: "typing", RoomID: roomID, Data: map[string]any{
 		"user_id": in.mxid,
 		"typing":  timeout > 0,
+		// How long the indicator stays without another update.
+		"timeout": int(timeout.Seconds()),
 	}})
 	return nil
 }

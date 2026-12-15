@@ -125,6 +125,17 @@ func NewServer(svc *Service) *Server {
 		"message.send": withParams(func(ctx context.Context, p SendParams) (any, error) {
 			return svc.SendText(ctx, p)
 		}),
+		"room.receipts": withParams(func(ctx context.Context, p struct {
+			RoomID id.RoomID `json:"room_id"`
+		}) (any, error) {
+			return svc.Receipts(ctx, p.RoomID)
+		}),
+		"room.typing": withParams(func(ctx context.Context, p struct {
+			RoomID id.RoomID `json:"room_id"`
+			Typing bool      `json:"typing"`
+		}) (any, error) {
+			return true, svc.SetTyping(ctx, p.RoomID, p.Typing)
+		}),
 		"message.retry": withParams(func(ctx context.Context, p struct {
 			EventID id.EventID `json:"event_id"`
 		}) (any, error) {
@@ -328,7 +339,21 @@ func (s *Server) push(ctx context.Context, n local.Notification) error {
 	case "timeline_reset":
 		s.broadcast(map[string]any{"type": "timeline_reset", "room_id": n.RoomID})
 	case "typing":
-		s.broadcast(map[string]any{"type": "typing", "room_id": n.RoomID, "data": n.Data})
+		data, _ := n.Data.(map[string]any)
+		if data == nil {
+			return nil
+		}
+		// Add the name for "<name> is typing".
+		if userID, ok := data["user_id"].(id.UserID); ok {
+			data["name"], _ = s.svc.newNameCache().get(ctx, n.RoomID, userID)
+		}
+		s.broadcast(map[string]any{"type": "typing", "room_id": n.RoomID, "typing": data})
+	case "receipts":
+		receipts, err := s.svc.Receipts(ctx, n.RoomID)
+		if err != nil {
+			return err
+		}
+		s.broadcast(map[string]any{"type": "receipts", "room_id": n.RoomID, "receipts": receipts})
 	case "networks":
 		s.broadcast(map[string]any{"type": "networks", "networks": s.svc.ListNetworks(ctx)})
 	case "bridge_state":

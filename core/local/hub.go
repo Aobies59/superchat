@@ -10,7 +10,7 @@ import (
 // Notification is a change the app should know about. Room and message changes are
 // coalesced (flushed every 100 ms) so a burst of bridge events becomes one update.
 type Notification struct {
-	Type     string // "rooms", "messages", "timeline_reset", "typing", "bridge_state"
+	Type     string // "rooms", "messages", "timeline_reset", "typing", "receipts", "bridge_state"
 	RoomIDs  []id.RoomID
 	RoomID   id.RoomID
 	EventIDs []id.EventID
