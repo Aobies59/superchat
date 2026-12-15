@@ -1,0 +1,24 @@
+.DS_Store
+/build/
+/vendor/
+app/.build/
+app/.swiftpm/
+*.xcuserdata
+
+# Never commit user data, logs or local secrets.
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.log
+*.sock
+.env
+.env.*
+config.yaml
+*.p12
+*.pem
+*.key
+*.mobileprovision
+.claude/
+.vscode/
+.idea/

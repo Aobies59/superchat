@@ -1,0 +1,326 @@
+import AppKit
+import Foundation
+import Observation
+
+enum InboxFilter: Hashable {
+    case inbox, lowPriority, archive
+    case network(String)
+}
+
+@MainActor
+@Observable
+final class AppModel {
+    enum Status: Equatable {
+        case starting
+        case ready
+        case failed(String)
+    }
+
+    let core = CoreClient()
+    var status: Status = .starting
+    var networks: [NetworkInfo] = []
+    var sync: SyncStatus?
+    private(set) var roomsByID: [String: Room] = [:]
+    var filter: InboxFilter = .inbox
+    /// Text in the chat list's search field. While it isn't empty, the list shows every chat
+    /// whose name matches, from every tab.
+    var searchText = ""
+    /// Bumped by the Find Chat command to move focus into the search field.
+    var searchFocusRequest = 0
+    var isSearching: Bool { !searchQuery.isEmpty }
+    private var searchQuery: String { searchText.trimmingCharacters(in: .whitespacesAndNewlines) }
+    var selectedRoomID: String? {
+        didSet {
+            guard selectedRoomID != oldValue else { return }
+            replyingTo = nil
+            Task { await loadMessages() }
+        }
+    }
+    /// The message the composer is replying to, if any.
+    var replyingTo: Message?
+    private(set) var messages: [Message] = []
+    private(set) var hasOlderMessages = true
+    var showingAccounts = false
+    var showingAddAccount = false
+
+    /// Whether Esc has something to do in the main window (sheets handle their own Esc).
+    var canEscape: Bool {
+        !showingAccounts && !showingAddAccount && (isSearching || replyingTo != nil || selectedRoomID != nil)
+    }
+
+    /// Esc steps back one level: clears the search, then cancels a reply, then closes the chat
+    /// (back to "Select a chat").
+    func escape() {
+        if !searchText.isEmpty {
+            searchText = ""
+        } else if replyingTo != nil {
+            replyingTo = nil
+        } else {
+            selectedRoomID = nil
+        }
+    }
+    var lastError: String?
+
+    @ObservationIgnored private(set) var notifier: Notifier!
+
+    init() {
+        notifier = Notifier(model: self)
+        core.onEvent = { [weak self] data in
+            guard let event = try? CoreClient.decoder.decode(CoreEvent.self, from: data) else { return }
+            Task { @MainActor in self?.handle(event) }
+        }
+        core.onDisconnect = { [weak self] in
+            Task { @MainActor in self?.status = .failed("Lost connection to the Superchat core.") }
+        }
+    }
+
+    private var startedOnce = false
+
+    /// Starts the core the first time the app needs it. Reopening the window doesn't restart it.
+    func startIfNeeded() async {
+        guard !startedOnce else { return }
+        startedOnce = true
+        await start()
+    }
+
+    /// Unread chats across the inbox, for the menu bar icon.
+    var totalUnread: Int { unreadCount(.inbox) }
+
+    func start() async {
+        status = .starting
+        notifier.requestPermission()
+        do {
+            try await core.start()
+            status = .ready
+            await refreshNetworks()
+            await refreshRooms()
+            sync = try? await core.call("sync.status")
+        } catch {
+            status = .failed(error.localizedDescription)
+        }
+    }
+
+    // MARK: Data
+
+    var rooms: [Room] {
+        if isSearching { return searchResults }
+        return roomsByID.values
+            .filter { room in
+                switch filter {
+                case .inbox: !room.archived && !room.lowPriority
+                case .lowPriority: room.lowPriority && !room.archived
+                case .archive: room.archived
+                case .network(let id): room.network == id && !room.archived
+                }
+            }
+            .sorted { a, b in
+                if a.pinned != b.pinned { return a.pinned }
+                if a.pinned, (a.pinOrder ?? 0) != (b.pinOrder ?? 0) { return (a.pinOrder ?? 0) < (b.pinOrder ?? 0) }
+                return a.lastTs > b.lastTs
+            }
+    }
+
+    /// Chats whose name matches the search, ignoring case and accents. Names that start with
+    /// the search come first, then the rest; each group by latest activity.
+    private var searchResults: [Room] {
+        let query = searchQuery
+        let options: String.CompareOptions = [.caseInsensitive, .diacriticInsensitive]
+        return roomsByID.values
+            .filter { $0.deleted != true && $0.name.range(of: query, options: options) != nil }
+            .sorted { a, b in
+                let aPrefix = a.name.range(of: query, options: options.union(.anchored)) != nil
+                let bPrefix = b.name.range(of: query, options: options.union(.anchored)) != nil
+                if aPrefix != bPrefix { return aPrefix }
+                return a.lastTs > b.lastTs
+            }
+    }
+
+    var selectedRoom: Room? { selectedRoomID.flatMap { roomsByID[$0] } }
+
+    func unreadCount(_ filter: InboxFilter) -> Int {
+        roomsByID.values.filter { room in
+            guard room.isUnread, !room.muted else { return false }
+            switch filter {
+            case .inbox: return !room.archived && !room.lowPriority
+            case .lowPriority: return room.lowPriority && !room.archived
+            case .archive: return false
+            case .network(let id): return room.network == id && !room.archived
+            }
+        }.count
+    }
+
+    var connectedNetworks: [NetworkInfo] { networks.filter { !$0.accounts.isEmpty } }
+
+    func network(_ id: String) -> NetworkInfo? { networks.first { $0.id == id } }
+
+    func refreshNetworks() async {
+        do { networks = try await core.call("networks.list") } catch { report(error) }
+    }
+
+    func refreshRooms() async {
+        do {
+            let list: [Room] = try await core.call("rooms.list")
+            roomsByID = Dictionary(uniqueKeysWithValues: list.map { ($0.id, $0) })
+        } catch { report(error) }
+    }
+
+    func loadMessages() async {
+        guard let roomID = selectedRoomID else {
+            messages = []
+            return
+        }
+        do {
+            let page: [Message] = try await core.call("messages.list", ["room_id": roomID, "limit": 50])
+            guard selectedRoomID == roomID else { return }
+            messages = page
+            hasOlderMessages = page.count == 50
+            await markRead(roomID)
+        } catch { report(error) }
+    }
+
+    func loadOlderMessages() async {
+        guard let roomID = selectedRoomID, let first = messages.first else { return }
+        do {
+            let page: [Message] = try await core.call("messages.list", [
+                "room_id": roomID, "limit": 50, "before_ts": first.ts, "before_row": first.row,
+            ])
+            guard selectedRoomID == roomID else { return }
+            messages.insert(contentsOf: page, at: 0)
+            hasOlderMessages = page.count == 50
+        } catch { report(error) }
+    }
+
+    func markRead(_ roomID: String) async {
+        guard let room = roomsByID[roomID], room.isUnread else { return }
+        _ = try? await core.callRaw("room.mark_read", ["room_id": roomID])
+    }
+
+    // MARK: Chat list actions
+
+    func markUnread(_ roomID: String) async {
+        // An open chat is marked read as soon as a message arrives, so close it first.
+        if selectedRoomID == roomID { selectedRoomID = nil }
+        await roomAction("room.mark_unread", ["room_id": roomID])
+    }
+
+    func forceMarkRead(_ roomID: String) async {
+        await roomAction("room.mark_read", ["room_id": roomID])
+    }
+
+    func setArchived(_ roomID: String, _ archived: Bool) async {
+        if archived, selectedRoomID == roomID { selectedRoomID = nil }
+        await roomAction("room.archive", ["room_id": roomID, "archived": archived])
+    }
+
+    func setPinned(_ roomID: String, _ pinned: Bool) async {
+        await roomAction("room.pin", ["room_id": roomID, "pinned": pinned])
+    }
+
+    /// Moves pinned chats within the pinned group, from a drag in the chat list.
+    func movePinned(_ pinned: [Room], from source: IndexSet, to destination: Int) {
+        var ordered = pinned
+        ordered.move(fromOffsets: source, toOffset: destination)
+        // Update right away so the row doesn't jump back while the core saves the order.
+        for (i, room) in ordered.enumerated() { roomsByID[room.id]?.pinOrder = Double(i) }
+        Task { await roomAction("room.reorder_pins", ["room_ids": ordered.map(\.id)]) }
+    }
+
+    func setLowPriority(_ roomID: String, _ on: Bool) async {
+        if on, selectedRoomID == roomID, filter != .lowPriority { selectedRoomID = nil }
+        await roomAction("room.low_priority", ["room_id": roomID, "low_priority": on])
+    }
+
+    private func roomAction(_ method: String, _ params: [String: Any]) async {
+        do { _ = try await core.callRaw(method, params) } catch { report(error) }
+    }
+
+    /// Whether the user is looking at this chat right now: it's open and the window is in front.
+    func isLookingAt(_ roomID: String) -> Bool {
+        selectedRoomID == roomID && NSApp.isActive && NSApp.keyWindow?.isMainSuperchatWindow == true
+    }
+
+    /// Opens a chat, e.g. from a notification.
+    func open(_ roomID: String) {
+        searchText = ""
+        selectedRoomID = roomID
+    }
+
+    /// The main window came to the front: the open chat is now being read.
+    func mainWindowBecameKey() {
+        guard let roomID = selectedRoomID else { return }
+        Task { await markRead(roomID) }
+    }
+
+    func send(_ text: String, to roomID: String) async {
+        do { _ = try await core.callRaw("message.send", ["room_id": roomID, "text": text]) } catch { report(error) }
+    }
+
+    func send(_ text: String, replyTo: String? = nil) async {
+        guard let roomID = selectedRoomID else { return }
+        var params: [String: Any] = ["room_id": roomID, "text": text]
+        if let replyTo { params["reply_to"] = replyTo }
+        do { _ = try await core.callRaw("message.send", params) } catch { report(error) }
+    }
+
+    func toggleReaction(_ message: Message, key: String) async {
+        let mine = message.reactions.contains { $0.key == key && $0.mine }
+        do {
+            _ = try await core.callRaw("message.react", [
+                "room_id": message.roomId, "event_id": message.id, "key": key, "remove": mine,
+            ])
+        } catch { report(error) }
+    }
+
+    func logout(network: String, account: String) async {
+        do {
+            _ = try await core.callRaw("logout", ["network": network, "account_id": account])
+            await refreshNetworks()
+        } catch { report(error) }
+    }
+
+    func report(_ error: Error) {
+        lastError = error.localizedDescription
+    }
+
+    // MARK: Events
+
+    private func handle(_ event: CoreEvent) {
+        switch event.type {
+        case "rooms":
+            for room in event.rooms ?? [] {
+                if room.deleted == true {
+                    roomsByID.removeValue(forKey: room.id)
+                    if selectedRoomID == room.id { selectedRoomID = nil }
+                } else {
+                    if roomsByID[room.id]?.isUnread == true, !room.isUnread { notifier.clear(roomID: room.id) }
+                    roomsByID[room.id] = room
+                }
+            }
+        case "messages":
+            for msg in event.messages ?? [] { notifier.consider(msg, in: roomsByID[msg.roomId]) }
+            guard let roomID = event.roomId, roomID == selectedRoomID else { return }
+            var changed = false
+            for msg in event.messages ?? [] {
+                if let i = messages.firstIndex(where: { $0.id == msg.id }) {
+                    messages[i] = msg
+                } else {
+                    messages.append(msg)
+                    changed = true
+                }
+            }
+            if changed {
+                messages.sort { ($0.ts, $0.row) < ($1.ts, $1.row) }
+                // Only counts as read if the window is in front; otherwise it waits until it is.
+                if isLookingAt(roomID) { Task { await markRead(roomID) } }
+            }
+        case "timeline_reset":
+            if event.roomId == selectedRoomID { Task { await loadMessages() } }
+        case "networks":
+            if let nets = event.networks { networks = nets }
+        case "sync":
+            sync = event.sync
+        default:
+            break
+        }
+    }
+}

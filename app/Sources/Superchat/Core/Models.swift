@@ -1,0 +1,243 @@
+import Foundation
+
+/// Bridge text that may be localized; we only show the English text.
+struct LocalText: Decodable, Hashable {
+    var text: String
+    init(_ text: String) { self.text = text }
+    init(from decoder: Decoder) throws {
+        if let s = try? decoder.singleValueContainer().decode(String.self) {
+            text = s
+            return
+        }
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        text = (try? c.decode(String.self, forKey: .text)) ?? ""
+    }
+    enum CodingKeys: String, CodingKey { case text }
+}
+
+// MARK: Networks and accounts
+
+struct NetworkInfo: Decodable, Identifiable, Hashable {
+    var id: String
+    var name: String
+    var url: String
+    var available: Bool
+    var error: String?
+    var needsSetup: Bool
+    var setup: NetworkSetup?
+    var flows: [LoginFlow]?
+    var accounts: [AccountInfo]
+}
+
+struct NetworkSetup: Decodable, Hashable {
+    var title: String
+    var description: String
+    var url: String?
+    var fields: [SetupField]
+}
+
+struct SetupField: Decodable, Hashable, Identifiable {
+    var id: String
+    var name: String
+    var description: String?
+    var type: String
+    var secret: Bool?
+}
+
+struct LoginFlow: Decodable, Hashable, Identifiable {
+    var id: String
+    var name: LocalText
+    var description: LocalText?
+}
+
+struct AccountInfo: Decodable, Hashable, Identifiable {
+    var id: String
+    var name: String
+    var state: String
+    var message: String?
+
+    var isConnected: Bool { state == "CONNECTED" || state == "BACKFILLING" }
+}
+
+// MARK: Login
+
+struct LoginResult: Decodable {
+    var processId: String
+    var step: LoginStep
+}
+
+struct LoginStep: Decodable {
+    var type: String
+    var stepId: String
+    var instructions: LocalText?
+    var userInput: UserInputParams?
+    var displayAndWait: DisplayAndWaitParams?
+    var cookies: CookiesParams?
+    var complete: CompleteParams?
+}
+
+struct UserInputParams: Decodable {
+    var fields: [InputField]
+}
+
+struct InputField: Decodable, Identifiable {
+    var type: String
+    var id: String
+    var name: LocalText
+    var description: LocalText?
+    var defaultValue: String?
+    var placeholder: LocalText?
+    var optional: Bool?
+    var options: [InputOption]?
+}
+
+struct InputOption: Decodable, Hashable {
+    var value: String
+    var label: LocalText
+}
+
+struct DisplayAndWaitParams: Decodable {
+    var type: String
+    var data: String?
+}
+
+/// A web sign-in: the page to open and the values to collect from it.
+struct CookiesParams: Decodable {
+    var url: String
+    var userAgent: String?
+    var userAgentHints: [String]?
+    var initialCookies: [LoginCookie]?
+    var fields: [CookieField]?
+    var extractJs: String?
+    var initJs: String?
+    var waitForUrlPattern: String?
+    var hidden: Bool?
+    var jsRequired: Bool?
+}
+
+struct CookieField: Decodable {
+    var id: String
+    var required: Bool
+    var sources: [CookieFieldSource]
+    var pattern: String?
+}
+
+struct CookieFieldSource: Decodable {
+    /// cookie, local_storage, request_header, request_body, redirect_url or special.
+    var type: String
+    var name: String
+    var requestUrlRegex: String?
+    var cookieDomain: String?
+}
+
+struct LoginCookie: Decodable {
+    var name: String
+    var value: String
+    var domain: String
+    var path: String?
+    var secure: Bool?
+    var httpOnly: Bool?
+}
+
+struct CompleteParams: Decodable {
+    var userLoginId: String?
+}
+
+// MARK: Chats
+
+struct Room: Decodable, Identifiable, Hashable {
+    var id: String
+    var network: String
+    var accountId: String
+    var name: String
+    var avatar: String?
+    var isDm: Bool
+    var lastTs: Int64
+    var preview: Preview?
+    var unread: Int
+    var markedUnread: Bool
+    var pinned: Bool
+    /// Position among pinned chats (lower first); ties fall back to latest activity.
+    var pinOrder: Double?
+    var lowPriority: Bool
+    var archived: Bool
+    var muted: Bool
+    var tags: [String]
+    var deleted: Bool?
+
+    var isUnread: Bool { unread > 0 || markedUnread }
+    var lastDate: Date { Date(timeIntervalSince1970: TimeInterval(lastTs) / 1000) }
+}
+
+struct Preview: Decodable, Hashable {
+    var senderName: String
+    var isMine: Bool
+    var text: String
+}
+
+struct Message: Decodable, Identifiable, Hashable {
+    var id: String
+    var roomId: String
+    var sender: String
+    var senderName: String
+    var senderAvatar: String?
+    var isMine: Bool
+    var ts: Int64
+    var row: Int64
+    var msgtype: String?
+    var body: String
+    var html: String?
+    var media: Media?
+    var replyTo: String?
+    var edited: Bool
+    var deleted: Bool
+    var reactions: [Reaction]
+    var status: String
+    var error: String?
+
+    var date: Date { Date(timeIntervalSince1970: TimeInterval(ts) / 1000) }
+}
+
+struct Media: Decodable, Hashable {
+    var path: String?
+    var mime: String?
+    var name: String?
+    var size: Int?
+    var width: Int?
+    var height: Int?
+    var duration: Int?
+    var thumb: String?
+}
+
+struct Reaction: Decodable, Hashable {
+    var key: String
+    var count: Int
+    var mine: Bool
+}
+
+struct SyncStatus: Decodable, Equatable {
+    var syncing: Bool
+    var total: Int
+    var done: Int
+    var networks: [NetworkSync]
+}
+
+struct NetworkSync: Decodable, Equatable, Identifiable {
+    var network: String
+    var name: String
+    var connecting: Bool
+    var total: Int
+    var done: Int
+    var waiting: Int?
+    var id: String { network }
+}
+
+/// The params of a pushed "event" notification.
+struct CoreEvent: Decodable {
+    var type: String
+    var sync: SyncStatus?
+    var rooms: [Room]?
+    var messages: [Message]?
+    var roomId: String?
+    var networks: [NetworkInfo]?
+}

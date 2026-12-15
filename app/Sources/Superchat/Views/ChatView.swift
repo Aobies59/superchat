@@ -1,0 +1,297 @@
+import SwiftUI
+
+/// A chat: messages with bubbles, reactions and a composer. Basic for now (milestone 2 polishes it).
+struct ChatView: View {
+    @Environment(AppModel.self) private var model
+    let room: Room
+    @State private var draft = ""
+    @FocusState private var composerFocused: Bool
+    /// How far the view is scrolled up from the newest message, in points.
+    @State private var distanceFromBottom: CGFloat = 0
+    /// Messages that arrived while scrolled up, shown on the scroll-to-bottom button.
+    @State private var unseenCount = 0
+
+    /// Scrolled up further than this shows the scroll-to-bottom button.
+    private static let buttonThreshold: CGFloat = 400
+    /// Within this of the bottom, new messages scroll into view on their own.
+    private static let followThreshold: CGFloat = 80
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 2) {
+                        if model.hasOlderMessages && !model.messages.isEmpty {
+                            Button("Load earlier messages") { Task { await model.loadOlderMessages() } }
+                                .buttonStyle(.link)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 8)
+                        }
+                        ForEach(Array(model.messages.enumerated()), id: \.element.id) { i, msg in
+                            let prev = i > 0 ? model.messages[i - 1] : nil
+                            if prev == nil || !Calendar.current.isDate(prev!.date, inSameDayAs: msg.date) {
+                                DayDivider(date: msg.date)
+                            }
+                            MessageRow(message: msg, room: room,
+                                       showSender: !room.isDm && !msg.isMine && prev?.sender != msg.sender,
+                                       repliedTo: msg.replyTo.flatMap { id in model.messages.first { $0.id == id } },
+                                       onReply: { model.replyingTo = msg; composerFocused = true })
+                                .id(msg.id)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+                }
+                .defaultScrollAnchor(.bottom)
+                .onScrollGeometryChange(for: CGFloat.self) { geo in
+                    max(0, geo.contentSize.height - geo.contentOffset.y - geo.containerSize.height)
+                } action: { _, distance in
+                    distanceFromBottom = distance
+                    if distance < Self.followThreshold { unseenCount = 0 }
+                }
+                .onChange(of: model.messages.last?.id) { old, last in
+                    guard let last, old != nil else { return }
+                    // Follow new messages only when already at the bottom, or when they're mine;
+                    // otherwise leave the view where it is and count them on the button.
+                    if distanceFromBottom < Self.followThreshold || model.messages.last?.isMine == true {
+                        withAnimation { proxy.scrollTo(last, anchor: .bottom) }
+                    } else {
+                        unseenCount += 1
+                    }
+                }
+                .overlay(alignment: .bottomTrailing) {
+                    if distanceFromBottom > Self.buttonThreshold {
+                        ScrollToBottomButton(unseen: unseenCount) {
+                            guard let last = model.messages.last?.id else { return }
+                            withAnimation { proxy.scrollTo(last, anchor: .bottom) }
+                            unseenCount = 0
+                        }
+                        .padding(16)
+                        .transition(.scale(scale: 0.6).combined(with: .opacity))
+                    }
+                }
+                .animation(.snappy(duration: 0.2), value: distanceFromBottom > Self.buttonThreshold)
+            }
+            Divider()
+            composer
+        }
+        .navigationTitle(room.name)
+        .navigationSubtitle(model.network(room.network)?.name ?? room.network)
+    }
+
+    private var composer: some View {
+        VStack(spacing: 6) {
+            if let replyTo = model.replyingTo {
+                HStack {
+                    Rectangle().fill(Color.accentColor).frame(width: 3)
+                    VStack(alignment: .leading) {
+                        Text("Replying to \(replyTo.senderName)").font(.caption.bold())
+                        Text(replyTo.body).font(.caption).lineLimit(1).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button { model.replyingTo = nil } label: { Image(systemName: "xmark.circle.fill") }
+                        .buttonStyle(.borderless)
+                }
+                .frame(height: 32)
+            }
+            HStack(alignment: .bottom, spacing: 8) {
+                TextField("Message", text: $draft, axis: .vertical)
+                    .textFieldStyle(.plain)
+                    .lineLimit(1...8)
+                    .focused($composerFocused)
+                    .onSubmit(send)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(RoundedRectangle(cornerRadius: 18).fill(.quaternary.opacity(0.6)))
+                Button(action: send) { Image(systemName: "arrow.up.circle.fill").font(.system(size: 26)) }
+                    .buttonStyle(.borderless)
+                    .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .keyboardShortcut(.return, modifiers: [])
+            }
+        }
+        .padding(12)
+        .onAppear { composerFocused = true }
+    }
+
+    private func send() {
+        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        draft = ""
+        let reply = model.replyingTo?.id
+        model.replyingTo = nil
+        Task { await model.send(text, replyTo: reply) }
+    }
+}
+
+private struct DayDivider: View {
+    let date: Date
+    var body: some View {
+        Text(date.formatted(date: .complete, time: .omitted))
+            .font(.caption.weight(.medium))
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 10)
+    }
+}
+
+private struct MessageRow: View {
+    @Environment(AppModel.self) private var model
+    let message: Message
+    let room: Room
+    let showSender: Bool
+    let repliedTo: Message?
+    let onReply: () -> Void
+
+    var body: some View {
+        HStack(alignment: .bottom, spacing: 8) {
+            if message.isMine { Spacer(minLength: 60) }
+            if !message.isMine && !room.isDm {
+                AvatarView(name: message.senderName, path: message.senderAvatar, size: 28)
+                    .opacity(showSender ? 1 : 0)
+            }
+            VStack(alignment: message.isMine ? .trailing : .leading, spacing: 2) {
+                if showSender {
+                    Text(message.senderName).font(.caption.bold()).foregroundStyle(AvatarView.color(for: message.senderName))
+                }
+                bubble
+                if !message.reactions.isEmpty {
+                    HStack(spacing: 4) {
+                        ForEach(message.reactions, id: \.key) { r in
+                            Button { Task { await model.toggleReaction(message, key: r.key) } } label: {
+                                Text(r.count > 1 ? "\(r.key) \(r.count)" : r.key).font(.caption)
+                                    .padding(.horizontal, 6).padding(.vertical, 2)
+                                    .background(Capsule().fill(r.mine ? Color.accentColor.opacity(0.25) : Color.secondary.opacity(0.15)))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+            if !message.isMine { Spacer(minLength: 60) }
+        }
+        .padding(.top, showSender ? 8 : 1)
+        .contextMenu {
+            Button("Reply") { onReply() }
+            Menu("React") {
+                ForEach(["👍", "❤️", "😂", "😮", "😢", "🙏"], id: \.self) { e in
+                    Button(e) { Task { await model.toggleReaction(message, key: e) } }
+                }
+            }
+            if !message.body.isEmpty {
+                Button("Copy") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(message.body, forType: .string)
+                }
+            }
+        }
+    }
+
+    private var bubble: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if let repliedTo {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(repliedTo.senderName).font(.caption.bold())
+                    Text(repliedTo.body.isEmpty ? "Attachment" : repliedTo.body).font(.caption).lineLimit(2)
+                }
+                .padding(6)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 8).fill(.black.opacity(0.08)))
+            }
+            if message.deleted {
+                Text("Message deleted").italic().foregroundStyle(.secondary)
+            } else {
+                if let media = message.media { MediaView(media: media, msgtype: message.msgtype) }
+                if !message.body.isEmpty {
+                    Text(message.body).textSelection(.enabled)
+                }
+            }
+            HStack(spacing: 4) {
+                if message.edited { Text("edited") }
+                Text(message.date.formatted(date: .omitted, time: .shortened))
+                if message.isMine { statusIcon }
+            }
+            .font(.caption2)
+            .foregroundStyle(message.isMine ? .white.opacity(0.75) : .secondary)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .foregroundStyle(message.isMine ? .white : .primary)
+        .background(RoundedRectangle(cornerRadius: 16, style: .continuous)
+            .fill(message.isMine ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.quaternary.opacity(0.7))))
+        .help(message.error ?? "")
+    }
+
+    @ViewBuilder private var statusIcon: some View {
+        switch message.status {
+        case "pending": Image(systemName: "clock")
+        case "failed": Image(systemName: "exclamationmark.circle.fill").foregroundStyle(.red)
+        default: Image(systemName: "checkmark")
+        }
+    }
+}
+
+private struct MediaView: View {
+    let media: Media
+    let msgtype: String?
+
+    var body: some View {
+        if (msgtype == "m.image" || msgtype == "m.sticker"), let img = ImageCache.image(media.path ?? media.thumb) {
+            Image(nsImage: img)
+                .resizable()
+                .scaledToFit()
+                .frame(maxWidth: 320, maxHeight: 320)
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+                .onTapGesture { open() }
+        } else {
+            Button(action: open) {
+                Label(media.name ?? "File", systemImage: icon).lineLimit(1)
+            }
+            .buttonStyle(.plain)
+            .padding(8)
+            .background(RoundedRectangle(cornerRadius: 8).fill(.black.opacity(0.08)))
+        }
+    }
+
+    private var icon: String {
+        switch msgtype {
+        case "m.video": "film"
+        case "m.audio": "waveform"
+        case "m.image": "photo"
+        default: "doc"
+        }
+    }
+
+    private func open() {
+        if let path = media.path { NSWorkspace.shared.open(URL(fileURLWithPath: path)) }
+    }
+}
+
+/// The round button that jumps back to the newest message, with a count of new ones.
+private struct ScrollToBottomButton: View {
+    let unseen: Int
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "chevron.down")
+                .font(.system(size: 14, weight: .semibold))
+                .frame(width: 36, height: 36)
+                .background(.regularMaterial, in: Circle())
+                .overlay(Circle().strokeBorder(.separator, lineWidth: 0.5))
+                .shadow(color: .black.opacity(0.15), radius: 4, y: 2)
+                .overlay(alignment: .topTrailing) {
+                    if unseen > 0 {
+                        Text(unseen > 99 ? "99+" : "\(unseen)")
+                            .font(.caption2.bold()).monospacedDigit()
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 5).padding(.vertical, 1)
+                            .background(Capsule().fill(Color.accentColor))
+                            .offset(x: 6, y: -6)
+                    }
+                }
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .help("Scroll to the newest message")
+    }
+}
