@@ -188,6 +188,11 @@ struct Message: Decodable, Identifiable, Hashable {
     var body: String
     var html: String?
     var media: Media?
+    /// Media the network left out (Instagram reels and posts from history sync): "video",
+    /// "image" or "media". Only a preview image is there until it's fetched.
+    var unresolved: String?
+    /// Link to the original post, for shared reels and posts.
+    var externalUrl: String?
     var replyTo: String?
     var edited: Bool
     var deleted: Bool

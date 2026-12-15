@@ -125,6 +125,11 @@ func NewServer(svc *Service) *Server {
 		"message.send": withParams(func(ctx context.Context, p SendParams) (any, error) {
 			return svc.SendText(ctx, p)
 		}),
+		"message.resolve_media": withParams(func(ctx context.Context, p struct {
+			EventID id.EventID `json:"event_id"`
+		}) (any, error) {
+			return true, svc.ResolveMedia(ctx, p.EventID)
+		}),
 		"message.edit": withParams(func(ctx context.Context, p struct {
 			RoomID  id.RoomID  `json:"room_id"`
 			EventID id.EventID `json:"event_id"`

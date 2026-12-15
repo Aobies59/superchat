@@ -55,12 +55,18 @@ type Message struct {
 	Body         string     `json:"body"`
 	HTML         string     `json:"html,omitempty"`
 	Media        *Media     `json:"media,omitempty"`
-	ReplyTo      id.EventID `json:"reply_to,omitempty"`
-	Edited       bool       `json:"edited"`
-	Deleted      bool       `json:"deleted"`
-	Reactions    []Reaction `json:"reactions"`
-	Status       string     `json:"status"`
-	Error        string     `json:"error,omitempty"`
+	// Unresolved is set when the network left the media out (e.g. an Instagram reel from
+	// history sync shows only a preview image): "video", "image" or "media". The app asks
+	// for it with message.resolve_media.
+	Unresolved string `json:"unresolved,omitempty"`
+	// ExternalURL links to the original post, for shared reels and posts.
+	ExternalURL string     `json:"external_url,omitempty"`
+	ReplyTo     id.EventID `json:"reply_to,omitempty"`
+	Edited      bool       `json:"edited"`
+	Deleted     bool       `json:"deleted"`
+	Reactions   []Reaction `json:"reactions"`
+	Status      string     `json:"status"`
+	Error       string     `json:"error,omitempty"`
 }
 
 type Media struct {
@@ -247,6 +253,9 @@ func (svc *Service) renderMessage(ctx context.Context, e *local.StoredEvent, nam
 	}
 	var content event.MessageEventContent
 	_ = jsonv2.Unmarshal(e.Content, &content)
+	// Fields the standard content type drops.
+	var extra map[string]json.RawMessage
+	_ = json.Unmarshal(e.Content, &extra)
 	if e.Type == event.EventSticker {
 		content.MsgType = "m.sticker"
 	}
@@ -263,8 +272,27 @@ func (svc *Service) renderMessage(ctx context.Context, e *local.StoredEvent, nam
 			}
 			var edit event.MessageEventContent
 			if jsonv2.Unmarshal(r.Content, &edit) == nil && edit.NewContent != nil {
-				content.Body, content.FormattedBody, content.Format = edit.NewContent.Body, edit.NewContent.FormattedBody, edit.NewContent.Format
-				m.Edited = true
+				if edit.NewContent.URL != "" || edit.NewContent.File != nil {
+					// An edit that brings media (fetched reels and posts) replaces the whole
+					// message, keeping what it replied to.
+					replyTo := content.RelatesTo
+					content = *edit.NewContent
+					content.RelatesTo = replyTo
+					extra = map[string]json.RawMessage{}
+					var raw struct {
+						NewContent map[string]json.RawMessage `json:"m.new_content"`
+					}
+					if json.Unmarshal(r.Content, &raw) == nil && raw.NewContent != nil {
+						extra = raw.NewContent
+					}
+				} else {
+					content.Body, content.FormattedBody, content.Format = edit.NewContent.Body, edit.NewContent.FormattedBody, edit.NewContent.Format
+				}
+				var flags struct {
+					DontRenderEdited bool `json:"com.beeper.dont_render_edited"`
+				}
+				_ = json.Unmarshal(r.Content, &flags)
+				m.Edited = m.Edited || !flags.DontRenderEdited
 			}
 		case string(event.RelAnnotation):
 			var rc event.ReactionEventContent
@@ -287,6 +315,19 @@ func (svc *Service) renderMessage(ctx context.Context, e *local.StoredEvent, nam
 	}
 	m.MsgType = string(content.MsgType)
 	m.Body = content.Body
+	if raw, ok := extra["com.beeper.unresolved_media"]; ok {
+		var um struct {
+			MediaType string `json:"media_type"`
+		}
+		_ = json.Unmarshal(raw, &um)
+		m.Unresolved = um.MediaType
+		if m.Unresolved == "" {
+			m.Unresolved = "media"
+		}
+	}
+	if raw, ok := extra["external_url"]; ok {
+		_ = json.Unmarshal(raw, &m.ExternalURL)
+	}
 	if content.Format == event.FormatHTML {
 		m.HTML = content.FormattedBody
 	}

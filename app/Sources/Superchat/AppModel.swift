@@ -230,6 +230,24 @@ final class AppModel {
         await roomAction("room.low_priority", ["room_id": roomID, "low_priority": on])
     }
 
+    /// Messages whose left-out media was already requested, so scrolling past them again
+    /// doesn't ask the network twice. Value: whether the request failed.
+    var mediaRequests: [String: Bool] = [:]
+
+    /// Asks the bridge to fetch a reel or post that came in as a preview only. The message
+    /// updates itself when the media arrives.
+    func resolveMedia(_ messageID: String) {
+        guard mediaRequests[messageID] == nil else { return }
+        mediaRequests[messageID] = false
+        Task {
+            do {
+                _ = try await core.callRaw("message.resolve_media", ["event_id": messageID])
+            } catch {
+                mediaRequests[messageID] = true
+            }
+        }
+    }
+
     private func roomAction(_ method: String, _ params: [String: Any]) async {
         do { _ = try await core.callRaw(method, params) } catch { report(error) }
     }

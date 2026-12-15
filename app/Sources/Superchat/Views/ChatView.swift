@@ -1,3 +1,4 @@
+import AVKit
 import SwiftUI
 
 /// A chat: messages with bubbles, reactions and a composer. Basic for now (milestone 2 polishes it).
@@ -200,8 +201,25 @@ private struct MessageRow: View {
             if message.deleted {
                 Text("Message deleted").italic().foregroundStyle(.secondary)
             } else {
-                if let media = message.media { MediaView(media: media, msgtype: message.msgtype) }
-                if !message.body.isEmpty {
+                if let media = message.media {
+                    if message.unresolved != nil {
+                        UnresolvedMediaView(message: message, media: media)
+                    } else if message.msgtype == "m.video" {
+                        VideoView(media: media)
+                    } else {
+                        MediaView(media: media, msgtype: message.msgtype)
+                    }
+                }
+                if let link = message.externalUrl, let url = URL(string: link) {
+                    Link(destination: url) {
+                        Label(link.contains("/reel/") ? "Open reel in Instagram" : "Open in Instagram",
+                              systemImage: "arrow.up.right.square")
+                            .font(.caption)
+                    }
+                    .foregroundStyle(message.isMine ? AnyShapeStyle(.white) : AnyShapeStyle(.tint))
+                }
+                // A shared reel's text is just its link, which the button above already opens.
+                if !message.body.isEmpty, !(message.externalUrl != nil && message.body.contains("instagram.com/")) {
                     Text(message.body).textSelection(.enabled)
                 }
             }
@@ -263,6 +281,156 @@ private struct MediaView: View {
 
     private func open() {
         if let path = media.path { NSWorkspace.shared.open(URL(fileURLWithPath: path)) }
+    }
+}
+
+/// Size for a picture or video in a bubble: keeps its shape within 280 × 420 points.
+private func mediaSize(_ media: Media) -> CGSize {
+    guard let w = media.width, let h = media.height, w > 0, h > 0 else { return CGSize(width: 240, height: 320) }
+    let scale = min(280 / CGFloat(w), 420 / CGFloat(h), 1)
+    return CGSize(width: CGFloat(w) * scale, height: CGFloat(h) * scale)
+}
+
+/// A video that plays in the chat, looping like Instagram's reels. A frame of it shows until
+/// it's clicked; then the system player takes over with its compact "inline" controls (the
+/// default "floating" controls are too big for a bubble and overlap each other).
+private struct VideoView: View {
+    let media: Media
+    @State private var playback: Playback?
+    @State private var poster: NSImage?
+
+    var body: some View {
+        let size = mediaSize(media)
+        ZStack {
+            if let playback {
+                SystemPlayerView(player: playback.player)
+            } else if let poster {
+                Image(nsImage: poster).resizable().scaledToFill()
+            } else {
+                Color.black
+            }
+            if playback == nil {
+                Image(systemName: "play.circle.fill")
+                    .font(.system(size: 40))
+                    .foregroundStyle(.white, .black.opacity(0.35))
+                    .shadow(radius: 4)
+                    .allowsHitTesting(false)
+            }
+        }
+        .frame(width: size.width, height: size.height)
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+        .contentShape(Rectangle())
+        .onTapGesture { if playback == nil { togglePlay() } }
+        .task(id: media.path) { poster = await Self.firstFrame(media) }
+        .onDisappear {
+            playback?.stop()
+            playback = nil
+        }
+    }
+
+    private func togglePlay() {
+        if let asset = Self.asset(media) {
+            let new = Playback(asset: asset)
+            playback = new
+            new.play()
+        }
+    }
+
+    /// Stored media files have no extension, so the player is told the file type.
+    static func asset(_ media: Media) -> AVURLAsset? {
+        guard let path = media.path else { return nil }
+        var options: [String: Any] = [:]
+        if let mime = media.mime { options[AVURLAssetOverrideMIMETypeKey] = mime }
+        return AVURLAsset(url: URL(fileURLWithPath: path), options: options)
+    }
+
+    static func firstFrame(_ media: Media) async -> NSImage? {
+        if let thumb = ImageCache.image(media.thumb) { return thumb }
+        guard let asset = asset(media) else { return nil }
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: 560, height: 840)
+        guard let frame = try? await generator.image(at: .zero).image else { return nil }
+        return NSImage(cgImage: frame, size: .zero)
+    }
+}
+
+/// One video's player, looping like Instagram.
+@MainActor
+private final class Playback {
+    let player = AVQueuePlayer()
+    private var looper: AVPlayerLooper?
+
+    init(asset: AVURLAsset) {
+        looper = AVPlayerLooper(player: player, templateItem: AVPlayerItem(asset: asset))
+    }
+
+    func play() { player.play() }
+
+    func stop() {
+        player.pause()
+        looper?.disableLooping()
+        looper = nil
+    }
+}
+
+/// The system player with its compact "inline" controls: a bar along the bottom edge.
+private struct SystemPlayerView: NSViewRepresentable {
+    let player: AVPlayer
+
+    func makeNSView(context: Context) -> AVPlayerView {
+        let view = AVPlayerView()
+        view.player = player
+        view.controlsStyle = .inline
+        view.videoGravity = .resizeAspectFill
+        view.showsFullScreenToggleButton = true
+        return view
+    }
+
+    func updateNSView(_ view: AVPlayerView, context: Context) {
+        if view.player !== player { view.player = player }
+    }
+
+    static func dismantleNSView(_ view: AVPlayerView, coordinator: ()) {
+        view.player?.pause()
+        view.player = nil
+    }
+}
+
+/// A reel or post that came in as a preview image only (history sync leaves the media out).
+/// It's fetched from the network when it scrolls into view, as Beeper does, and the message
+/// then turns into the real video or picture.
+private struct UnresolvedMediaView: View {
+    @Environment(AppModel.self) private var model
+    let message: Message
+    let media: Media
+
+    var body: some View {
+        let size = mediaSize(media)
+        let failed = model.mediaRequests[message.id] == true
+        ZStack {
+            if let img = ImageCache.image(media.path ?? media.thumb) {
+                Image(nsImage: img).resizable().scaledToFill()
+            } else {
+                Color.black
+            }
+            VStack(spacing: 6) {
+                if failed {
+                    Image(systemName: "exclamationmark.triangle.fill").font(.title2)
+                    Text(message.unresolved == "video" ? "Couldn't load the reel" : "Couldn't load the post")
+                        .font(.caption.weight(.medium))
+                } else {
+                    ProgressView().controlSize(.small).tint(.white)
+                    Text(message.unresolved == "video" ? "Loading reel…" : "Loading…").font(.caption.weight(.medium))
+                }
+            }
+            .foregroundStyle(.white)
+            .padding(10)
+            .background(.black.opacity(0.45), in: RoundedRectangle(cornerRadius: 10))
+        }
+        .frame(width: size.width, height: size.height)
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+        .onAppear { model.resolveMedia(message.id) }
     }
 }
 
