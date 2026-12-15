@@ -230,6 +230,21 @@ final class AppModel {
         await roomAction("room.low_priority", ["room_id": roomID, "low_priority": on])
     }
 
+    /// Sends a message that failed once more.
+    func retrySend(_ message: Message) async {
+        if let i = messages.firstIndex(where: { $0.id == message.id }) {
+            messages[i].status = "pending"
+            messages[i].error = nil
+        }
+        await roomAction("message.retry", ["event_id": message.id])
+    }
+
+    /// Removes a message that failed to send. It never reached the network.
+    func cancelSend(_ message: Message) async {
+        messages.removeAll { $0.id == message.id }
+        await roomAction("message.cancel", ["event_id": message.id])
+    }
+
     /// Messages whose left-out media was already requested, so scrolling past them again
     /// doesn't ask the network twice. Value: whether the request failed.
     var mediaRequests: [String: Bool] = [:]

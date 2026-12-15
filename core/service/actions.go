@@ -52,6 +52,26 @@ func (svc *Service) sendAsMe(ctx context.Context, roomID id.RoomID, evtType even
 	return evt.ID, nil
 }
 
+// RetrySend hands a message that failed to send back to the bridge.
+func (svc *Service) RetrySend(ctx context.Context, evtID id.EventID) error {
+	stored, err := svc.Store.GetEvent(ctx, evtID)
+	if err != nil {
+		return err
+	} else if stored == nil {
+		return local.ErrNotFailed
+	}
+	net, err := svc.networkForRoom(ctx, stored.RoomID)
+	if err != nil {
+		return err
+	}
+	evt, err := svc.Store.PrepareRetry(ctx, evtID)
+	if err != nil {
+		return err
+	}
+	go net.Bridge.QueueMatrixEvent(net.Bridge.BackgroundCtx, evt)
+	return nil
+}
+
 type SendParams struct {
 	RoomID  id.RoomID  `json:"room_id"`
 	Text    string     `json:"text"`

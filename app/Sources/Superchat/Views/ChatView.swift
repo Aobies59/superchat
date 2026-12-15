@@ -73,11 +73,25 @@ struct ChatView: View {
                 }
                 .animation(.snappy(duration: 0.2), value: distanceFromBottom > Self.buttonThreshold)
             }
+            if let problem = accountProblem {
+                AccountProblemBanner(network: room.network, networkName: model.network(room.network)?.name ?? room.network,
+                                     message: problem)
+            }
             Divider()
             composer
         }
         .navigationTitle(room.name)
         .navigationSubtitle(model.network(room.network)?.name ?? room.network)
+    }
+
+    /// Why this chat's account can't send right now (e.g. Discord wants its new terms
+    /// accepted), or nil while it works. Connecting and syncing aren't problems.
+    private var accountProblem: String? {
+        guard let acct = model.network(room.network)?.accounts.first(where: { $0.id == room.accountId }) else { return nil }
+        switch acct.state {
+        case "CONNECTED", "BACKFILLING", "CONNECTING", "STARTING", "": return nil
+        default: return acct.message?.isEmpty == false ? acct.message : "This account is disconnected."
+        }
     }
 
     private var composer: some View {
@@ -177,6 +191,11 @@ private struct MessageRow: View {
                 ForEach(["👍", "❤️", "😂", "😮", "😢", "🙏"], id: \.self) { e in
                     Button(e) { Task { await model.toggleReaction(message, key: e) } }
                 }
+            }
+            if message.isMine && message.status == "failed" {
+                Button("Retry Sending") { Task { await model.retrySend(message) } }
+                Button("Cancel Message", role: .destructive) { Task { await model.cancelSend(message) } }
+                Divider()
             }
             if !message.body.isEmpty {
                 Button("Copy") {
@@ -281,6 +300,40 @@ private struct MediaView: View {
 
     private func open() {
         if let path = media.path { NSWorkspace.shared.open(URL(fileURLWithPath: path)) }
+    }
+}
+
+/// Shown above the composer when the chat's account can't send, with the network's reason.
+private struct AccountProblemBanner: View {
+    let network: String
+    let networkName: String
+    let message: String
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Messages to \(networkName) can't be sent right now").font(.callout.weight(.semibold))
+                Text(message).font(.callout).foregroundStyle(.secondary).lineLimit(3)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if network == "discord" {
+                Button("Open Discord", action: openDiscord)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity)
+        .background(.orange.opacity(0.1))
+    }
+
+    /// The Discord app if it's installed, otherwise Discord in the browser.
+    private func openDiscord() {
+        if let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.hnc.Discord") {
+            NSWorkspace.shared.openApplication(at: app, configuration: .init())
+        } else if let url = URL(string: "https://discord.com/app") {
+            NSWorkspace.shared.open(url)
+        }
     }
 }
 

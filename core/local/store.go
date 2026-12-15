@@ -579,3 +579,61 @@ func (s *Store) ReorderPins(ctx context.Context, roomIDs []id.RoomID) error {
 	}
 	return err
 }
+
+// ErrNotFailed is returned when retrying or cancelling a message that didn't fail.
+var ErrNotFailed = errors.New("only messages that failed to send can be retried or cancelled")
+
+// failedOwnEvent returns one of the local user's events that failed to send.
+func (s *Store) failedOwnEvent(ctx context.Context, evtID id.EventID) (*StoredEvent, error) {
+	evt, err := s.GetEvent(ctx, evtID)
+	if err != nil {
+		return nil, err
+	} else if evt == nil || evt.Sender != Me || evt.Status != "failed" {
+		return nil, ErrNotFailed
+	}
+	return evt, nil
+}
+
+// PrepareRetry marks a failed message as sending again and returns it, rebuilt as the event
+// the bridge first received (same ID), so it can be handed to the bridge once more.
+func (s *Store) PrepareRetry(ctx context.Context, evtID id.EventID) (*event.Event, error) {
+	stored, err := s.failedOwnEvent(ctx, evtID)
+	if err != nil {
+		return nil, err
+	}
+	evtType := stored.Type
+	evtType.Class = event.MessageEventType
+	evt := &event.Event{
+		ID:        stored.ID,
+		RoomID:    stored.RoomID,
+		Sender:    stored.Sender,
+		Type:      evtType,
+		Timestamp: stored.TS,
+		Content:   event.Content{VeryRaw: stored.Content},
+	}
+	if err = evt.Content.ParseRaw(evtType); err != nil {
+		return nil, err
+	}
+	if err = s.setEventStatus(ctx, evtID, "pending", ""); err != nil {
+		return nil, err
+	}
+	s.Hub.MessagesChanged(stored.RoomID, evtID)
+	return evt, nil
+}
+
+// CancelFailed deletes a message that failed to send. It never reached the network, so it
+// only disappears here.
+func (s *Store) CancelFailed(ctx context.Context, evtID id.EventID) error {
+	stored, err := s.failedOwnEvent(ctx, evtID)
+	if err != nil {
+		return err
+	}
+	if _, err = s.DB.Exec(ctx, `DELETE FROM events WHERE event_id=$1`, evtID); err != nil {
+		return err
+	}
+	// Recompute the chat's last activity without it, then have the app reload the chat.
+	_, _ = s.DB.Exec(ctx, `UPDATE rooms SET last_ts=COALESCE((SELECT MAX(ts) FROM events WHERE room_id=$1
+		AND type IN ('m.room.message', 'm.sticker', 'm.room.encrypted')), 0) WHERE room_id=$1`, stored.RoomID)
+	s.Hub.TimelineReset(stored.RoomID)
+	return nil
+}

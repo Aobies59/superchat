@@ -125,6 +125,16 @@ func NewServer(svc *Service) *Server {
 		"message.send": withParams(func(ctx context.Context, p SendParams) (any, error) {
 			return svc.SendText(ctx, p)
 		}),
+		"message.retry": withParams(func(ctx context.Context, p struct {
+			EventID id.EventID `json:"event_id"`
+		}) (any, error) {
+			return true, svc.RetrySend(ctx, p.EventID)
+		}),
+		"message.cancel": withParams(func(ctx context.Context, p struct {
+			EventID id.EventID `json:"event_id"`
+		}) (any, error) {
+			return true, svc.Store.CancelFailed(ctx, p.EventID)
+		}),
 		"message.resolve_media": withParams(func(ctx context.Context, p struct {
 			EventID id.EventID `json:"event_id"`
 		}) (any, error) {
