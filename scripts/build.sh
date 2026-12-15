@@ -27,6 +27,17 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$SWIFT_BIN" "$APP/Contents/MacOS/Superchat"
 cp "$ROOT/build/superchat-core" "$APP/Contents/MacOS/superchat-core"
+
+# App icon. Superchat's own icon goes in app/Icon (AppIcon.icns, plus Assets.car for the
+# current macOS icon style). Until there is one, the build borrows the Messages icon from this
+# Mac's own copy of Messages: Apple's artwork is never stored in the repository.
+ICON_DIR="$ROOT/app/Icon"
+if [ ! -f "$ICON_DIR/AppIcon.icns" ]; then
+  ICON_DIR="/System/Applications/Messages.app/Contents/Resources"
+fi
+for f in AppIcon.icns Assets.car; do
+  if [ -f "$ICON_DIR/$f" ]; then cp "$ICON_DIR/$f" "$APP/Contents/Resources/$f"; fi
+done
 cat > "$APP/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -39,6 +50,8 @@ cat > "$APP/Contents/Info.plist" <<EOF
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$VERSION</string>
   <key>CFBundleVersion</key><string>$VERSION</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
+  <key>CFBundleIconName</key><string>AppIcon</string>
   <key>LSMinimumSystemVersion</key><string>15.0</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSPrincipalClass</key><string>NSApplication</string>
