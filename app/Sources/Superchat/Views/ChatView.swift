@@ -112,6 +112,7 @@ struct ChatView: View {
                     }
                 }
                 .onChange(of: room.id) {
+                    AudioPlayback.shared.stop()
                     stickToBottom = true
                     unseenCount = 0
                 }
@@ -194,6 +195,7 @@ struct ChatView: View {
             installPasteMonitor()
         }
         .onDisappear {
+            AudioPlayback.shared.stop()  // closing the chat stops its voice note
             PasteInterceptor.shared.clearHandler(owner: pasteOwner)
             attachments.forEach { $0.discard() }
             attachments = []
@@ -326,6 +328,8 @@ private struct MessageRow: View {
                         UnresolvedMediaView(message: message, media: media)
                     } else if message.msgtype == "m.video" {
                         VideoView(media: media)
+                    } else if message.msgtype == "m.audio" {
+                        AudioPlayerView(media: media, isMine: message.isMine)
                     } else {
                         MediaView(media: media, msgtype: message.msgtype)
                     }
@@ -339,7 +343,8 @@ private struct MessageRow: View {
                     .foregroundStyle(message.isMine ? AnyShapeStyle(.white) : AnyShapeStyle(.tint))
                 }
                 // A shared reel's text is just its link, which the button above already opens.
-                if !message.body.isEmpty, !(message.externalUrl != nil && message.body.contains("instagram.com/")) {
+                if !message.body.isEmpty, !(message.externalUrl != nil && message.body.contains("instagram.com/")),
+                   !(message.msgtype == "m.audio" && Self.looksLikeFileName(message.body)) {
                     Text(message.body).textSelection(.enabled)
                 }
             }
@@ -357,6 +362,12 @@ private struct MessageRow: View {
         .background(RoundedRectangle(cornerRadius: 16, style: .continuous)
             .fill(message.isMine ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.quaternary.opacity(0.7))))
         .help(message.error ?? "")
+    }
+
+    /// Some networks put an audio message's file name ("Voice message.ogg",
+    /// "audioclip-....mp4") in its text; that isn't worth showing under the player.
+    static func looksLikeFileName(_ text: String) -> Bool {
+        !text.contains("\n") && text.range(of: #"\.[A-Za-z0-9]{2,4}$"#, options: .regularExpression) != nil
     }
 
     @ViewBuilder private var statusIcon: some View {
