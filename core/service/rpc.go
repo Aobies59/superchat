@@ -205,6 +205,15 @@ func NewServer(svc *Service) *Server {
 		}) (any, error) {
 			return true, svc.Store.ReorderPins(ctx, p.RoomIDs)
 		}),
+		"room.info": withParams(func(ctx context.Context, p struct {
+			RoomID  id.RoomID `json:"room_id"`
+			Refresh bool      `json:"refresh"`
+		}) (any, error) {
+			return svc.RoomInfo(ctx, p.RoomID, p.Refresh)
+		}),
+		"room.shared": withParams(func(ctx context.Context, p SharedParams) (any, error) {
+			return svc.Shared(ctx, p)
+		}),
 		"room.low_priority": withParams(func(ctx context.Context, p struct {
 			RoomID      id.RoomID `json:"room_id"`
 			LowPriority bool      `json:"low_priority"`

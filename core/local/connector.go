@@ -64,6 +64,9 @@ func (c *Connector) GetCapabilities() *bridgev2.MatrixCapabilities {
 		AutoJoinInvites:       true,
 		BatchSending:          true,
 		ArbitraryMemberChange: true,
+		// Lets bridges keep phone numbers, usernames and other contact details on their
+		// ghosts, which the contact panel shows. SetExtraProfileMeta itself has nothing to do.
+		ExtraProfileMeta: true,
 	}
 }
 

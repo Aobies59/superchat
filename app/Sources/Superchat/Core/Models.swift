@@ -220,6 +220,66 @@ struct Reaction: Decodable, Hashable {
     var mine: Bool
 }
 
+// MARK: Contact panel
+
+struct RoomInfo: Decodable {
+    var roomId: String
+    var network: String
+    var account: String?
+    var name: String
+    var avatar: String?
+    var isDm: Bool
+    var topic: String?
+    /// The other person, in 1:1 chats.
+    var contact: Contact?
+    var members: [Member]
+}
+
+struct Contact: Decodable {
+    var id: String
+    var name: String
+    var avatar: String?
+    var isBot: Bool
+    var details: [ContactDetail]
+}
+
+struct ContactDetail: Decodable, Hashable {
+    /// phone, username, email or timezone.
+    var kind: String
+    var label: String
+    var value: String
+}
+
+struct Member: Decodable, Identifiable, Hashable {
+    var userId: String
+    var name: String
+    var avatar: String?
+    var isMe: Bool
+    var id: String { userId }
+}
+
+struct SharedPage: Decodable {
+    var messages: [Message]?
+    var links: [SharedLink]?
+    var next: SharedCursor?
+}
+
+struct SharedCursor: Decodable {
+    var ts: Int64
+    var row: Int64
+}
+
+struct SharedLink: Decodable, Identifiable, Hashable {
+    var url: String
+    var messageId: String
+    var ts: Int64
+    var row: Int64
+    var senderName: String
+    var text: String
+    var id: String { messageId + "|" + url }
+    var date: Date { Date(timeIntervalSince1970: TimeInterval(ts) / 1000) }
+}
+
 struct SyncStatus: Decodable, Equatable {
     var syncing: Bool
     var total: Int

@@ -94,6 +94,8 @@ func bridgeConfig(name bridgev2.BridgeName) (*bridgeconfig.BridgeConfig, error) 
 	b.BridgeMute = true
 	b.OnlyBridgeTags = nil
 	b.Relay.Enabled = false
+	// Keep contacts' phone numbers for the contact panel; everything stays on this Mac.
+	b.PhoneNumbersInProfile = true
 	b.Permissions = bridgeconfig.PermissionConfig{}
 	if err = yaml.Unmarshal([]byte(`{"superchat.local": "admin"}`), &b.Permissions); err != nil {
 		return nil, err

@@ -48,6 +48,10 @@ final class AppModel {
     var replyingTo: Message?
     private(set) var messages: [Message] = []
     private(set) var hasOlderMessages = true
+    /// Whether the contact panel is open beside the chat. It stays open across chats.
+    var showingContactInfo = UserDefaults.standard.bool(forKey: "showingContactInfo") {
+        didSet { UserDefaults.standard.set(showingContactInfo, forKey: "showingContactInfo") }
+    }
     var showingAccounts = false
     var showingAddAccount = false
 

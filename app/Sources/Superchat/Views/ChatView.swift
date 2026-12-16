@@ -36,7 +36,65 @@ struct ChatView: View {
         var containerHeight: CGFloat
     }
 
+    /// The contact panel's width. It slides in over the chat; only once it's in place does the
+    /// chat narrow to make room, in one step. Animating the chat's width instead re-wraps every
+    /// visible bubble and re-follows the bottom on each frame, which made the slide jitter.
+    private static let panelWidth: CGFloat = 320
+    /// Whether the panel is on screen (it animates).
+    @State private var panelShown = false
+    /// Whether the chat has made room for the panel (it doesn't animate).
+    @State private var panelReserved = false
+
     var body: some View {
+        ZStack(alignment: .trailing) {
+            chat
+                .padding(.trailing, panelReserved ? Self.panelWidth : 0)
+            if panelShown {
+                HStack(spacing: 0) {
+                    Divider()
+                    ContactPanel(room: room)
+                }
+                .frame(width: Self.panelWidth)
+                .frame(maxHeight: .infinity)
+                .background(.background)
+                .transition(.move(edge: .trailing))
+            }
+        }
+        .clipped()
+        .onAppear {
+            // Opening another chat with the panel open shows it at once, without the slide.
+            panelShown = model.showingContactInfo
+            panelReserved = model.showingContactInfo
+        }
+        .onChange(of: model.showingContactInfo) { _, show in
+            if show {
+                withAnimation(.snappy(duration: 0.25)) {
+                    panelShown = true
+                } completion: {
+                    if model.showingContactInfo { panelReserved = true }
+                }
+            } else {
+                // Widen the chat under the panel first, then slide the panel away.
+                panelReserved = false
+                withAnimation(.snappy(duration: 0.25)) { panelShown = false }
+            }
+        }
+        .navigationTitle(room.name)
+        .navigationSubtitle(model.network(room.network)?.name ?? room.network)
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    model.showingContactInfo.toggle()
+                } label: {
+                    Label(room.isDm ? "Contact Info" : "Chat Info", systemImage: "info.circle")
+                }
+                .help(room.isDm ? "Show contact info, media, files and links" : "Show chat info, media, files and links")
+                .keyboardShortcut("i", modifiers: [.command])
+            }
+        }
+    }
+
+    private var chat: some View {
         VStack(spacing: 0) {
             ScrollViewReader { _ in
                 ScrollView {
@@ -151,8 +209,6 @@ struct ChatView: View {
             attachments.append(contentsOf: files)
             return !files.isEmpty
         }
-        .navigationTitle(room.name)
-        .navigationSubtitle(model.network(room.network)?.name ?? room.network)
     }
 
     /// Scroll to the bottom on the next turn of the run loop, at most once per turn and at most
@@ -417,7 +473,7 @@ private struct MessageRow: View {
     }
 }
 
-private struct MediaView: View {
+struct MediaView: View {
     let media: Media
     let msgtype: String?
 
@@ -448,9 +504,12 @@ private struct MediaView: View {
         }
     }
 
-    private func open() {
-        guard let url = Self.openableURL(media) else { return }
-        if Self.isRunnable(url) {
+    private func open() { Self.open(media) }
+
+    /// Opens a media file in its usual app. Programs and scripts are only shown in Finder.
+    static func open(_ media: Media) {
+        guard let url = openableURL(media) else { return }
+        if isRunnable(url) {
             // Never run a program or script someone sent with one click: show it in Finder.
             NSWorkspace.shared.activateFileViewerSelecting([url])
         } else {

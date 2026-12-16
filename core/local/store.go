@@ -474,6 +474,15 @@ func (s *Store) Timeline(ctx context.Context, roomID id.RoomID, beforeTS int64, 
 		ORDER BY ts DESC, rowid DESC LIMIT $4`, roomID, beforeTS, beforeRow, limit)
 }
 
+// QueryTimeline is Timeline with an extra SQL condition on the events (a constant from the
+// service, never user input).
+func (s *Store) QueryTimeline(ctx context.Context, roomID id.RoomID, filter string, beforeTS, beforeRow int64, limit int) ([]*StoredEvent, error) {
+	return s.queryEvents(ctx, `SELECT `+eventColumns+` FROM events
+		WHERE room_id=$1 AND rel_type='' AND type IN ('m.room.message','m.sticker') AND redacted=0 AND `+filter+`
+		  AND (ts < $2 OR (ts = $2 AND rowid < $3))
+		ORDER BY ts DESC, rowid DESC LIMIT $4`, roomID, beforeTS, beforeRow, limit)
+}
+
 // Related returns the edits and reactions that point at the given events.
 func (s *Store) Related(ctx context.Context, ids []id.EventID) ([]*StoredEvent, error) {
 	if len(ids) == 0 {
