@@ -11,6 +11,9 @@ struct ChatView: View {
     @State private var distanceFromBottom: CGFloat = 0
     /// Messages that arrived while scrolled up, shown on the scroll-to-bottom button.
     @State private var unseenCount = 0
+    /// Images and files pasted or dropped, waiting to be sent.
+    @State private var attachments: [Attachment] = []
+    @State private var pasteOwner = UUID()
 
     /// Scrolled up further than this shows the scroll-to-bottom button.
     private static let buttonThreshold: CGFloat = 400
@@ -92,6 +95,11 @@ struct ChatView: View {
             Divider()
             composer
         }
+        .dropDestination(for: URL.self) { urls, _ in
+            let files = urls.filter(\.isFileURL).map(Attachment.init(file:))
+            attachments.append(contentsOf: files)
+            return !files.isEmpty
+        }
         .navigationTitle(room.name)
         .navigationSubtitle(model.network(room.network)?.name ?? room.network)
     }
@@ -121,6 +129,9 @@ struct ChatView: View {
                 }
                 .frame(height: 32)
             }
+            if !attachments.isEmpty {
+                AttachmentStrip(attachments: $attachments)
+            }
             HStack(alignment: .bottom, spacing: 8) {
                 TextField("Message", text: $draft, axis: .vertical)
                     .textFieldStyle(.plain)
@@ -133,21 +144,58 @@ struct ChatView: View {
                     .background(RoundedRectangle(cornerRadius: 18).fill(.quaternary.opacity(0.6)))
                 Button(action: send) { Image(systemName: "arrow.up.circle.fill").font(.system(size: 26)) }
                     .buttonStyle(.borderless)
-                    .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && attachments.isEmpty)
                     .keyboardShortcut(.return, modifiers: [])
             }
         }
         .padding(12)
-        .onAppear { composerFocused = true }
+        .onAppear {
+            composerFocused = true
+            installPasteMonitor()
+        }
+        .onDisappear {
+            PasteInterceptor.shared.clearHandler(owner: pasteOwner)
+            attachments.forEach { $0.discard() }
+            attachments = []
+        }
+        .onChange(of: room.id) {
+            attachments.forEach { $0.discard() }
+            attachments = []
+        }
+    }
+
+    /// Pasting an image or files (⌘V or Edit ▸ Paste) attaches them; text pastes as usual.
+    private func installPasteMonitor() {
+        PasteInterceptor.shared.install()
+        PasteInterceptor.shared.setHandler(owner: pasteOwner) { pb in
+            guard let found = Attachment.fromPasteboard(pb), !found.isEmpty else { return false }
+            attachments.append(contentsOf: found)
+            composerFocused = true
+            return true
+        }
     }
 
     private func send() {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
+        let files = attachments
+        guard !text.isEmpty || !files.isEmpty else { return }
         draft = ""
+        attachments = []
         let reply = model.replyingTo?.id
         model.replyingTo = nil
-        Task { await model.send(text, replyTo: reply) }
+        let roomID = room.id
+        Task {
+            if files.isEmpty {
+                await model.send(text, replyTo: reply)
+                return
+            }
+            // The text goes with the first file as its caption.
+            for (i, file) in files.enumerated() {
+                await model.sendFile(file, to: roomID, caption: i == 0 && !text.isEmpty ? text : nil,
+                                     replyTo: i == 0 ? reply : nil)
+                file.discard()
+            }
+        }
     }
 }
 

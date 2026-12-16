@@ -125,6 +125,9 @@ func NewServer(svc *Service) *Server {
 		"message.send": withParams(func(ctx context.Context, p SendParams) (any, error) {
 			return svc.SendText(ctx, p)
 		}),
+		"message.send_file": withParams(func(ctx context.Context, p SendFileParams) (any, error) {
+			return svc.SendFile(ctx, p)
+		}),
 		"room.receipts": withParams(func(ctx context.Context, p struct {
 			RoomID id.RoomID `json:"room_id"`
 		}) (any, error) {

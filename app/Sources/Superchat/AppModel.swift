@@ -307,6 +307,14 @@ final class AppModel {
         do { _ = try await core.callRaw("message.send", params) } catch { report(error) }
     }
 
+    func sendFile(_ file: Attachment, to roomID: String, caption: String?, replyTo: String?) async {
+        stopTyping()
+        var params: [String: Any] = ["room_id": roomID, "path": file.url.path, "name": file.name]
+        if let caption { params["caption"] = caption }
+        if let replyTo { params["reply_to"] = replyTo }
+        do { _ = try await core.callRaw("message.send_file", params) } catch { report(error) }
+    }
+
     func toggleReaction(_ message: Message, key: String) async {
         let mine = message.reactions.contains { $0.key == key && $0.mine }
         do {
