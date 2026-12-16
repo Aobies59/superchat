@@ -178,6 +178,14 @@ struct AudioPlayerView: View {
     private var track: Color { isMine ? .white.opacity(0.35) : .secondary.opacity(0.3) }
 
     var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            player
+            TranscriptView(media: media, isMine: isMine)
+        }
+        .frame(width: 220, alignment: .leading)
+    }
+
+    private var player: some View {
         HStack(spacing: 10) {
             Button { playback.toggle(media) } label: {
                 ZStack {
@@ -213,7 +221,6 @@ struct AudioPlayerView: View {
                 .foregroundStyle(isMine ? .white.opacity(0.85) : .secondary)
             }
         }
-        .frame(width: 220)
         .padding(.vertical, 2)
     }
 
@@ -252,5 +259,74 @@ struct AudioPlayerView: View {
     private var rateLabel: String {
         let r = playback.rate
         return r == r.rounded() ? "\(Int(r))×" : "\(r)×"
+    }
+}
+
+/// Under an audio message: a "Transcribe" button, then the text Whisper heard and its language.
+private struct TranscriptView: View {
+    let media: Media
+    let isMine: Bool
+    private var transcription: Transcription { .shared }
+    @State private var askToDownload = false
+
+    var body: some View {
+        Group {
+            if let path = media.path {
+                if let result = transcription.results[path] {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(result.text.isEmpty ? "No speech found." : result.text)
+                            .italic(result.text.isEmpty)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if !result.language.isEmpty {
+                            Text(result.language.capitalized)
+                                .font(.caption2)
+                                .foregroundStyle(secondary)
+                        }
+                    }
+                } else if transcription.working.contains(path) {
+                    status("Transcribing…", spinner: true)
+                } else if case .downloading(let progress) = transcription.model, transcription.isWaiting(path) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        status("Downloading speech model… \(Int(progress * 100))%", spinner: false)
+                        ProgressView(value: progress).controlSize(.small).tint(isMine ? .white : .accentColor)
+                    }
+                } else {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Button(action: start) {
+                            Label("Transcribe", systemImage: "text.bubble")
+                                .font(.caption.weight(.medium))
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(isMine ? .white : .accentColor)
+                        if let error = transcription.errors[path] {
+                            Text(error).font(.caption2).foregroundStyle(secondary)
+                        }
+                    }
+                }
+            }
+        }
+        .alert("Download the speech model?", isPresented: $askToDownload) {
+            Button("Download") { transcription.transcribe(media) }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Transcribing runs on this Mac with Whisper, which also detects the language. "
+                 + "It needs a one-time \(Transcription.modelSizeText) download. Audio never leaves your Mac.")
+        }
+    }
+
+    private var secondary: Color { isMine ? .white.opacity(0.75) : .secondary }
+
+    private func start() {
+        if transcription.model == .ready { transcription.transcribe(media) } else { askToDownload = true }
+    }
+
+    private func status(_ text: String, spinner: Bool) -> some View {
+        HStack(spacing: 6) {
+            if spinner { ProgressView().controlSize(.mini).tint(isMine ? .white : nil) }
+            Text(text)
+        }
+        .font(.caption)
+        .foregroundStyle(secondary)
     }
 }

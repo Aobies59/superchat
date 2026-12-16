@@ -10,6 +10,9 @@ VERSION="0.1.0"
 # 1. Signal's crypto library (cached after the first build).
 "$ROOT/scripts/build-libsignal.sh"
 
+# 1b. whisper.cpp for transcribing audio messages (cached after the first build).
+"$ROOT/scripts/build-whisper.sh"
+
 # 2. Go core with all six bridge connectors.
 echo "Building superchat-core"
 mkdir -p "$ROOT/build"

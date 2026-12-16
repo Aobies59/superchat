@@ -1,5 +1,6 @@
 import AVKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// A chat: messages with bubbles, reactions and a composer. Basic for now (milestone 2 polishes it).
 struct ChatView: View {
@@ -16,6 +17,9 @@ struct ChatView: View {
     /// Whether the chat follows the newest message. Only your own scrolling changes it:
     /// scrolling up turns it off, scrolling back to the bottom turns it on.
     @State private var stickToBottom = true
+    @State private var scrollPosition = ScrollPosition(edge: .bottom)
+    /// Bookkeeping for following the bottom; a reference so changing it doesn't redraw.
+    @State private var follow = FollowState()
     /// Images and files pasted or dropped, waiting to be sent.
     @State private var attachments: [Attachment] = []
     @State private var pasteOwner = UUID()
@@ -34,7 +38,7 @@ struct ChatView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            ScrollViewReader { proxy in
+            ScrollViewReader { _ in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 2) {
                         if model.hasOlderMessages && !model.messages.isEmpty {
@@ -73,13 +77,15 @@ struct ChatView: View {
                     .padding(.horizontal, 16)
                     .padding(.vertical, 12)
                 }
+                .scrollPosition($scrollPosition)
                 .defaultScrollAnchor(.bottom, for: .initialOffset)
                 .defaultScrollAnchor(.bottom, for: .alignment)
-                // While following, growth (a new message, the typing dots, an image loading, the
-                // composer) keeps the bottom in place; scrolled up, it keeps what you're reading
-                // in place. The scroll view does this itself: jumping to the bottom from our own
-                // code on every size change fought with its layout and could loop forever.
-                .defaultScrollAnchor(stickToBottom ? .bottom : .top, for: .sizeChanges)
+                // Growth keeps the top in place (so what you're reading stays put while scrolled
+                // up); following the bottom is done below. The scroll view's own "keep the
+                // bottom" anchor isn't used: it ignores a message that grows in place (a
+                // transcript, an image loading), and combined with jumps of our own it fought
+                // over the position and could loop forever.
+                .defaultScrollAnchor(.top, for: .sizeChanges)
                 .onScrollGeometryChange(for: ScrollMetrics.self) { geo in
                     ScrollMetrics(distance: max(0, geo.contentSize.height - geo.contentOffset.y - geo.containerSize.height),
                                   contentHeight: geo.contentSize.height, containerHeight: geo.containerSize.height)
@@ -97,6 +103,10 @@ struct ChatView: View {
                         } else if new.distance > old.distance, stickToBottom {
                             stickToBottom = false
                         }
+                    } else if stickToBottom, new.distance > 0.5 {
+                        // Something grew or shrank (a message, the typing dots, an image or a
+                        // transcript, the composer) while following: back to the very bottom.
+                        followBottom()
                     }
                 }
                 .onChange(of: model.messages.last?.id) { old, last in
@@ -105,7 +115,7 @@ struct ChatView: View {
                         // Sending always brings you back down.
                         if !stickToBottom {
                             stickToBottom = true
-                            proxy.scrollTo(Self.bottomID, anchor: .bottom)
+                            scrollPosition.scrollTo(edge: .bottom)
                         }
                     } else if !stickToBottom {
                         unseenCount += 1
@@ -121,7 +131,7 @@ struct ChatView: View {
                         ScrollToBottomButton(unseen: unseenCount) {
                             stickToBottom = true
                             unseenCount = 0
-                            withAnimation { proxy.scrollTo(Self.bottomID, anchor: .bottom) }
+                            withAnimation { scrollPosition.scrollTo(edge: .bottom) }
                         }
                         .padding(16)
                         .transition(.scale(scale: 0.6).combined(with: .opacity))
@@ -143,6 +153,22 @@ struct ChatView: View {
         }
         .navigationTitle(room.name)
         .navigationSubtitle(model.network(room.network)?.name ?? room.network)
+    }
+
+    /// Scroll to the bottom on the next turn of the run loop, at most once per turn and at most
+    /// 30 times a second, so layout passes that keep resizing the list can never start an
+    /// endless jump loop (that once froze the app).
+    private func followBottom() {
+        guard !follow.pending else { return }
+        let now = Date()
+        follow.recent = follow.recent.filter { now.timeIntervalSince($0) < 1 }
+        guard follow.recent.count < 30 else { return }
+        follow.recent.append(now)
+        follow.pending = true
+        DispatchQueue.main.async {
+            follow.pending = false
+            if stickToBottom { scrollPosition.scrollTo(edge: .bottom) }
+        }
     }
 
     /// Why this chat's account can't send right now (e.g. Discord wants its new terms
@@ -239,6 +265,11 @@ struct ChatView: View {
             }
         }
     }
+}
+
+private final class FollowState {
+    var pending = false
+    var recent: [Date] = []
 }
 
 private struct DayDivider: View {
@@ -418,7 +449,53 @@ private struct MediaView: View {
     }
 
     private func open() {
-        if let path = media.path { NSWorkspace.shared.open(URL(fileURLWithPath: path)) }
+        guard let url = Self.openableURL(media) else { return }
+        if Self.isRunnable(url) {
+            // Never run a program or script someone sent with one click: show it in Finder.
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+        } else {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    /// Files that would run code when opened: apps, programs, scripts, installers.
+    static func isRunnable(_ url: URL) -> Bool {
+        let ext = url.pathExtension.lowercased()
+        if ["jar", "command", "tool", "pkg", "mpkg", "terminal", "workflow", "scpt", "applescript",
+            "app", "exe", "msi", "bat", "cmd", "ps1", "vbs", "dll", "so", "dylib"].contains(ext) { return true }
+        guard let type = UTType(filenameExtension: ext) else { return false }
+        return [.executable, .script, .shellScript, .application, .applicationBundle, .unixExecutable]
+            .contains { type.conforms(to: $0) }
+    }
+
+    /// The media file under its real name and extension, for opening in another app. Stored
+    /// media files have no extension, so opening them directly picks the wrong app (a photo
+    /// opened in a text editor). A hard link in the cache folder carries the name without
+    /// copying the data; if linking fails, the file is copied.
+    static func openableURL(_ media: Media) -> URL? {
+        guard let path = media.path else { return nil }
+        let file = URL(fileURLWithPath: path)
+        var name = (media.name ?? "").replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
+        if name.isEmpty || name.hasPrefix(".") { name = "file" }
+        let preferred = media.mime.flatMap { UTType(mimeType: String($0.split(separator: ";")[0])) }?
+            .preferredFilenameExtension
+        if (name as NSString).pathExtension.isEmpty, let preferred {
+            name += "." + preferred
+        }
+        let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Superchat/Open", isDirectory: true)
+            .appendingPathComponent(file.lastPathComponent, isDirectory: true)
+        let target = dir.appendingPathComponent(name)
+        if FileManager.default.fileExists(atPath: target.path) { return target }
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            do { try FileManager.default.linkItem(at: file, to: target) }
+            catch { try FileManager.default.copyItem(at: file, to: target) }
+            return target
+        } catch {
+            return file
+        }
     }
 }
 
