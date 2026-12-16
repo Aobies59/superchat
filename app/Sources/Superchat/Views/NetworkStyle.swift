@@ -77,6 +77,36 @@ enum ImageCache {
         cache[path] = img
         return img
     }
+
+    private static var thumbs: [String: NSImage] = [:]
+
+    /// The image at `path` shrunk so its longer side is at most `maxPixels`, decoded once and
+    /// kept. Drawing a full-size photo into a small bubble makes it decode and scale the whole
+    /// picture as it scrolls into view, which stutters; a small ready-made copy doesn't.
+    static func thumbnail(_ path: String?, maxPixels: Int) -> NSImage? {
+        guard let path, !path.isEmpty else { return nil }
+        let key = "\(maxPixels)|\(path)"
+        if let img = thumbs[key] { return img }
+        let url = URL(fileURLWithPath: path) as CFURL
+        guard let src = CGImageSourceCreateWithURL(url, nil) else { return nil }
+        let opts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixels,
+        ]
+        let img: NSImage
+        if let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) {
+            // Report the size in points at 2x so it lays out like the original would at this size.
+            img = NSImage(cgImage: cg, size: NSSize(width: CGFloat(cg.width) / 2, height: CGFloat(cg.height) / 2))
+        } else if let full = image(path) {
+            img = full  // e.g. formats ImageIO can't thumbnail; fall back to the original
+        } else {
+            return nil
+        }
+        thumbs[key] = img
+        return img
+    }
 }
 
 /// A round avatar with initials as fallback and an optional network badge.

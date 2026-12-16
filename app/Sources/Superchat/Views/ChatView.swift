@@ -7,8 +7,10 @@ struct ChatView: View {
     let room: Room
     @State private var draft = ""
     @FocusState private var composerFocused: Bool
-    /// How far the view is scrolled up from the newest message, in points.
-    @State private var distanceFromBottom: CGFloat = 0
+    /// Whether you're scrolled far enough up to show the scroll-to-bottom button. Only this
+    /// flag is kept, not the scroll offset itself: state that changes on every scrolled frame
+    /// would rebuild the whole message list on every frame and make scrolling stutter.
+    @State private var showJumpButton = false
     /// Messages that arrived while scrolled up, shown on the scroll-to-bottom button.
     @State private var unseenCount = 0
     /// Whether the chat follows the newest message. Only your own scrolling changes it:
@@ -41,20 +43,27 @@ struct ChatView: View {
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 8)
                         }
-                        ForEach(Array(model.messages.enumerated()), id: \.element.id) { i, msg in
-                            let prev = i > 0 ? model.messages[i - 1] : nil
-                            if prev == nil || !Calendar.current.isDate(prev!.date, inSameDayAs: msg.date) {
-                                DayDivider(date: msg.date)
+                        let messages = model.messages
+                        let byID = Dictionary(messages.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+                        // One view per message (its day divider and read-by row inside it): the
+                        // lazy stack can then lay out only what's on screen instead of working out
+                        // how many views every message makes.
+                        ForEach(Array(messages.enumerated()), id: \.element.id) { i, msg in
+                            let prev = i > 0 ? messages[i - 1] : nil
+                            VStack(alignment: .leading, spacing: 2) {
+                                if prev == nil || !Calendar.current.isDate(prev!.date, inSameDayAs: msg.date) {
+                                    DayDivider(date: msg.date)
+                                }
+                                MessageRow(message: msg, room: room,
+                                           showSender: !room.isDm && !msg.isMine && prev?.sender != msg.sender,
+                                           repliedTo: msg.replyTo.flatMap { byID[$0] },
+                                           onReply: { model.replyingTo = msg; composerFocused = true })
+                                if !room.isDm {
+                                    let readers = model.readers(of: msg, next: i + 1 < messages.count ? messages[i + 1] : nil)
+                                    if !readers.isEmpty { ReadersRow(readers: readers) }
+                                }
                             }
-                            MessageRow(message: msg, room: room,
-                                       showSender: !room.isDm && !msg.isMine && prev?.sender != msg.sender,
-                                       repliedTo: msg.replyTo.flatMap { id in model.messages.first { $0.id == id } },
-                                       onReply: { model.replyingTo = msg; composerFocused = true })
-                                .id(msg.id)
-                            if !room.isDm {
-                                let readers = model.readers(of: msg, next: i + 1 < model.messages.count ? model.messages[i + 1] : nil)
-                                if !readers.isEmpty { ReadersRow(readers: readers) }
-                            }
+                            .id(msg.id)
                         }
                         if let typing = model.typingText(for: room) {
                             TypingRow(text: typing)
@@ -64,36 +73,41 @@ struct ChatView: View {
                     .padding(.horizontal, 16)
                     .padding(.vertical, 12)
                 }
-                .defaultScrollAnchor(.bottom)
+                .defaultScrollAnchor(.bottom, for: .initialOffset)
+                .defaultScrollAnchor(.bottom, for: .alignment)
+                // While following, growth (a new message, the typing dots, an image loading, the
+                // composer) keeps the bottom in place; scrolled up, it keeps what you're reading
+                // in place. The scroll view does this itself: jumping to the bottom from our own
+                // code on every size change fought with its layout and could loop forever.
+                .defaultScrollAnchor(stickToBottom ? .bottom : .top, for: .sizeChanges)
                 .onScrollGeometryChange(for: ScrollMetrics.self) { geo in
                     ScrollMetrics(distance: max(0, geo.contentSize.height - geo.contentOffset.y - geo.containerSize.height),
                                   contentHeight: geo.contentSize.height, containerHeight: geo.containerSize.height)
                 } action: { old, new in
-                    distanceFromBottom = new.distance
+                    // Each state write below is guarded so scrolling only touches state when
+                    // something actually flips.
+                    let show = new.distance > Self.buttonThreshold
+                    if show != showJumpButton { showJumpButton = show }
                     if new.contentHeight == old.contentHeight && new.containerHeight == old.containerHeight {
                         // Only the scroll position moved, so this is scrolling (yours, or a jump
                         // to the bottom). Moving up away from the bottom stops following.
                         if new.distance < Self.followThreshold {
-                            stickToBottom = true
-                            unseenCount = 0
-                        } else if new.distance > old.distance {
+                            if !stickToBottom { stickToBottom = true }
+                            if unseenCount != 0 { unseenCount = 0 }
+                        } else if new.distance > old.distance, stickToBottom {
                             stickToBottom = false
                         }
-                    } else if stickToBottom && new.distance > 0 {
-                        // Something grew or shrank (a message, the typing dots, an image loading,
-                        // the composer): stay at the very bottom.
-                        proxy.scrollTo(Self.bottomID, anchor: .bottom)
                     }
                 }
                 .onChange(of: model.messages.last?.id) { old, last in
                     guard last != nil, old != nil else { return }
                     if model.messages.last?.isMine == true {
                         // Sending always brings you back down.
-                        stickToBottom = true
-                    }
-                    if stickToBottom {
-                        proxy.scrollTo(Self.bottomID, anchor: .bottom)
-                    } else {
+                        if !stickToBottom {
+                            stickToBottom = true
+                            proxy.scrollTo(Self.bottomID, anchor: .bottom)
+                        }
+                    } else if !stickToBottom {
                         unseenCount += 1
                     }
                 }
@@ -102,7 +116,7 @@ struct ChatView: View {
                     unseenCount = 0
                 }
                 .overlay(alignment: .bottomTrailing) {
-                    if distanceFromBottom > Self.buttonThreshold {
+                    if showJumpButton {
                         ScrollToBottomButton(unseen: unseenCount) {
                             stickToBottom = true
                             unseenCount = 0
@@ -112,7 +126,7 @@ struct ChatView: View {
                         .transition(.scale(scale: 0.6).combined(with: .opacity))
                     }
                 }
-                .animation(.snappy(duration: 0.2), value: distanceFromBottom > Self.buttonThreshold)
+                .animation(.snappy(duration: 0.2), value: showJumpButton)
             }
             if let problem = accountProblem {
                 AccountProblemBanner(network: room.network, networkName: model.network(room.network)?.name ?? room.network,
@@ -366,7 +380,7 @@ private struct MediaView: View {
     let msgtype: String?
 
     var body: some View {
-        if (msgtype == "m.image" || msgtype == "m.sticker"), let img = ImageCache.image(media.path ?? media.thumb) {
+        if (msgtype == "m.image" || msgtype == "m.sticker"), let img = ImageCache.thumbnail(media.path ?? media.thumb, maxPixels: 640) {
             Image(nsImage: img)
                 .resizable()
                 .scaledToFit()
@@ -556,7 +570,7 @@ private struct UnresolvedMediaView: View {
         let size = mediaSize(media)
         let failed = model.mediaRequests[message.id] == true
         ZStack {
-            if let img = ImageCache.image(media.path ?? media.thumb) {
+            if let img = ImageCache.thumbnail(media.path ?? media.thumb, maxPixels: 640) {
                 Image(nsImage: img).resizable().scaledToFill()
             } else {
                 Color.black
