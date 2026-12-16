@@ -11,6 +11,9 @@ struct ChatView: View {
     @State private var distanceFromBottom: CGFloat = 0
     /// Messages that arrived while scrolled up, shown on the scroll-to-bottom button.
     @State private var unseenCount = 0
+    /// Whether the chat follows the newest message. Only your own scrolling changes it:
+    /// scrolling up turns it off, scrolling back to the bottom turns it on.
+    @State private var stickToBottom = true
     /// Images and files pasted or dropped, waiting to be sent.
     @State private var attachments: [Attachment] = []
     @State private var pasteOwner = UUID()
@@ -19,6 +22,13 @@ struct ChatView: View {
     private static let buttonThreshold: CGFloat = 400
     /// Within this of the bottom, new messages scroll into view on their own.
     private static let followThreshold: CGFloat = 80
+    private static let bottomID = "bottom"
+
+    private struct ScrollMetrics: Equatable {
+        var distance: CGFloat
+        var contentHeight: CGFloat
+        var containerHeight: CGFloat
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -47,40 +57,56 @@ struct ChatView: View {
                             }
                         }
                         if let typing = model.typingText(for: room) {
-                            TypingRow(text: typing).id("typing")
+                            TypingRow(text: typing)
                         }
+                        Color.clear.frame(height: 1).id(Self.bottomID)
                     }
                     .padding(.horizontal, 16)
                     .padding(.vertical, 12)
                 }
                 .defaultScrollAnchor(.bottom)
-                .onScrollGeometryChange(for: CGFloat.self) { geo in
-                    max(0, geo.contentSize.height - geo.contentOffset.y - geo.containerSize.height)
-                } action: { _, distance in
-                    distanceFromBottom = distance
-                    if distance < Self.followThreshold { unseenCount = 0 }
-                }
-                .onChange(of: model.typingText(for: room) != nil) { _, typing in
-                    if typing && distanceFromBottom < Self.followThreshold {
-                        withAnimation { proxy.scrollTo("typing", anchor: .bottom) }
+                .onScrollGeometryChange(for: ScrollMetrics.self) { geo in
+                    ScrollMetrics(distance: max(0, geo.contentSize.height - geo.contentOffset.y - geo.containerSize.height),
+                                  contentHeight: geo.contentSize.height, containerHeight: geo.containerSize.height)
+                } action: { old, new in
+                    distanceFromBottom = new.distance
+                    if new.contentHeight == old.contentHeight && new.containerHeight == old.containerHeight {
+                        // Only the scroll position moved, so this is scrolling (yours, or a jump
+                        // to the bottom). Moving up away from the bottom stops following.
+                        if new.distance < Self.followThreshold {
+                            stickToBottom = true
+                            unseenCount = 0
+                        } else if new.distance > old.distance {
+                            stickToBottom = false
+                        }
+                    } else if stickToBottom && new.distance > 0 {
+                        // Something grew or shrank (a message, the typing dots, an image loading,
+                        // the composer): stay at the very bottom.
+                        proxy.scrollTo(Self.bottomID, anchor: .bottom)
                     }
                 }
                 .onChange(of: model.messages.last?.id) { old, last in
-                    guard let last, old != nil else { return }
-                    // Follow new messages only when already at the bottom, or when they're mine;
-                    // otherwise leave the view where it is and count them on the button.
-                    if distanceFromBottom < Self.followThreshold || model.messages.last?.isMine == true {
-                        withAnimation { proxy.scrollTo(last, anchor: .bottom) }
+                    guard last != nil, old != nil else { return }
+                    if model.messages.last?.isMine == true {
+                        // Sending always brings you back down.
+                        stickToBottom = true
+                    }
+                    if stickToBottom {
+                        proxy.scrollTo(Self.bottomID, anchor: .bottom)
                     } else {
                         unseenCount += 1
                     }
                 }
+                .onChange(of: room.id) {
+                    stickToBottom = true
+                    unseenCount = 0
+                }
                 .overlay(alignment: .bottomTrailing) {
                     if distanceFromBottom > Self.buttonThreshold {
                         ScrollToBottomButton(unseen: unseenCount) {
-                            guard let last = model.messages.last?.id else { return }
-                            withAnimation { proxy.scrollTo(last, anchor: .bottom) }
+                            stickToBottom = true
                             unseenCount = 0
+                            withAnimation { proxy.scrollTo(Self.bottomID, anchor: .bottom) }
                         }
                         .padding(16)
                         .transition(.scale(scale: 0.6).combined(with: .opacity))
