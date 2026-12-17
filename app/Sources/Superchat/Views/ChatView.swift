@@ -81,10 +81,8 @@ struct ChatView: View {
             Divider()
             Composer(roomID: room.id, attachments: $attachments)
         }
-        .dropDestination(for: URL.self) { urls, _ in
-            let files = urls.filter(\.isFileURL).map(Attachment.init(file:))
-            attachments.append(contentsOf: files)
-            return !files.isEmpty
+        .onDrop(of: [.fileURL, .data], isTargeted: nil) { providers in
+            Attachment.fromDrop(providers) { attachments.append(contentsOf: $0) }
         }
     }
 
@@ -377,8 +375,10 @@ private struct Composer: View {
             }
             // The text goes with the first file as its caption.
             for (i, file) in files.enumerated() {
-                await model.sendFile(file, to: roomID, caption: i == 0 && !text.isEmpty ? text : nil,
+                let ready = await file.preparedForSending()
+                await model.sendFile(ready, to: roomID, caption: i == 0 && !text.isEmpty ? text : nil,
                                      replyTo: i == 0 ? reply : nil)
+                if ready != file { ready.discard() }
                 file.discard()
             }
         }
