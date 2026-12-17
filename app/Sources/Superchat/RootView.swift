@@ -3,6 +3,9 @@ import SwiftUI
 /// Beeper-style layout: sidebar (inboxes and networks), chat list, chat view.
 struct RootView: View {
     @Environment(AppModel.self) private var model
+    @State private var columnVisibility: NavigationSplitViewVisibility = .all
+    /// The sidebar's width as last laid out; a reference so tracking it doesn't redraw.
+    @State private var sidebar = SidebarSize()
 
     var body: some View {
         @Bindable var model = model
@@ -23,11 +26,26 @@ struct RootView: View {
                     Button("Try again") { Task { await model.start() } }
                 }
             case .ready:
-                NavigationSplitView {
+                NavigationSplitView(columnVisibility: $columnVisibility) {
                     Sidebar()
+                        .toolbar(removing: .sidebarToggle)
                         .navigationSplitViewColumnWidth(min: 190, ideal: 210, max: 260)
                 } content: {
                     ChatList()
+                        // Where the chat list starts is how wide the sidebar column is.
+                        .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minX } action: { x in
+                            if x > 0 { sidebar.width = x }
+                        }
+                        .toolbar {
+                            ToolbarItem(placement: .navigation) {
+                                Button(action: toggleSidebar) {
+                                    Label(columnVisibility == .all ? "Hide Sidebar" : "Show Sidebar",
+                                          systemImage: "sidebar.left")
+                                }
+                                .help(columnVisibility == .all ? "Hide the sidebar" : "Show the sidebar")
+                                .keyboardShortcut("s", modifiers: [.command, .control])
+                            }
+                        }
                         .navigationSplitViewColumnWidth(min: 280, ideal: 340, max: 460)
                 } detail: {
                     if let room = model.selectedRoom {
@@ -50,6 +68,39 @@ struct RootView: View {
         } message: {
             Text(model.lastError ?? "")
         }
+    }
+}
+
+/// The sidebar's last laid-out width.
+private final class SidebarSize {
+    var width: CGFloat = 210
+}
+
+extension RootView {
+    /// Shows or hides the sidebar by growing or shrinking the window by the sidebar's width
+    /// (on its left side), so the chat list and the chat keep their size and place. Squeezing
+    /// the chat instead re-wrapped every message on every frame of the slide, which lagged.
+    /// Where the screen has no room to grow, the window grows as far as it can.
+    private func toggleSidebar() {
+        let show = columnVisibility != .all
+        if let window = NSApp.windows.first(where: { $0.isMainSuperchatWindow }), let screen = window.screen,
+           !window.styleMask.contains(.fullScreen), !window.isZoomed {
+            var frame = window.frame
+            let visible = screen.visibleFrame
+            if show {
+                let grow = max(0, min(sidebar.width, visible.width - frame.width))
+                frame.size.width += grow
+                frame.origin.x -= grow
+                if frame.minX < visible.minX { frame.origin.x = visible.minX }
+            } else {
+                frame.size.width -= sidebar.width
+                frame.origin.x += sidebar.width
+            }
+            window.setFrame(frame, display: true)
+        }
+        var instant = Transaction()
+        instant.disablesAnimations = true
+        withTransaction(instant) { columnVisibility = show ? .all : .doubleColumn }
     }
 }
 

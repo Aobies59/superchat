@@ -59,6 +59,9 @@ struct ChatView: View {
         .navigationTitle(room.name)
         .navigationSubtitle(model.network(room.network)?.name ?? room.network)
         .toolbar {
+            // Keeps the info button at the window's right edge (the sidebar button before it
+            // would otherwise pull it to the left).
+            if #available(macOS 26, *) { ToolbarSpacer(.flexible) }
             ToolbarItem(placement: .primaryAction) {
                 Button {
                     model.showingContactInfo.toggle()
