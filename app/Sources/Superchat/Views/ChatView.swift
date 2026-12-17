@@ -498,7 +498,7 @@ private struct MessageRow: View {
                 // A shared reel's text is just its link, which the button above already opens.
                 if !message.body.isEmpty, !(message.externalUrl != nil && message.body.contains("instagram.com/")),
                    !(message.msgtype == "m.audio" && Self.looksLikeFileName(message.body)) {
-                    Text(message.body).textSelection(.enabled)
+                    LinkedText(text: message.body, isMine: message.isMine)
                 }
             }
             HStack(spacing: 4) {
