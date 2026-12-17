@@ -48,8 +48,9 @@ struct RootView: View {
                         }
                         .navigationSplitViewColumnWidth(min: 280, ideal: 340, max: 460)
                 } detail: {
-                    if let room = model.selectedRoom {
+                    if let room = model.shownRoom {
                         ChatView(room: room).id(room.id)
+                            .modifier(ChatChrome(room: room))
                     } else {
                         ContentUnavailableView("Select a chat", systemImage: "text.bubble")
                     }

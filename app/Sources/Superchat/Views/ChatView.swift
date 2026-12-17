@@ -56,26 +56,12 @@ struct ChatView: View {
                 withAnimation(.snappy(duration: 0.25)) { panelShown = false }
             }
         }
-        .navigationTitle(room.name)
-        .navigationSubtitle(model.network(room.network)?.name ?? room.network)
-        .toolbar {
-            // Keeps the info button at the window's right edge (the sidebar button before it
-            // would otherwise pull it to the left).
-            if #available(macOS 26, *) { ToolbarSpacer(.flexible) }
-            ToolbarItem(placement: .primaryAction) {
-                Button {
-                    model.showingContactInfo.toggle()
-                } label: {
-                    Label(room.isDm ? "Contact Info" : "Chat Info", systemImage: "info.circle")
-                }
-                .help(room.isDm ? "Show contact info, media, files and links" : "Show chat info, media, files and links")
-                .keyboardShortcut("i", modifiers: [.command])
-            }
-        }
     }
 
     private var chat: some View {
         VStack(spacing: 0) {
+            // Only shown once its first page is here (see AppModel.shownRoom), so the list is
+            // drawn once, already at the bottom.
             MessageList(roomID: room.id, isDm: room.isDm)
             if let problem = accountProblem {
                 AccountProblemBanner(network: room.network, networkName: model.network(room.network)?.name ?? room.network,
@@ -97,6 +83,33 @@ struct ChatView: View {
         case "CONNECTED", "BACKFILLING", "CONNECTING", "STARTING", "": return nil
         default: return acct.message?.isEmpty == false ? acct.message : "This account is disconnected."
         }
+    }
+}
+
+/// The open chat's title and toolbar. Applied outside the chat's per-room identity, so switching
+/// chats updates them in place: rebuilding the window's toolbar on every switch was slow.
+struct ChatChrome: ViewModifier {
+    @Environment(AppModel.self) private var model
+    let room: Room
+
+    func body(content: Content) -> some View {
+        content
+            .navigationTitle(room.name)
+            .navigationSubtitle(model.network(room.network)?.name ?? room.network)
+            .toolbar {
+                // Keeps the info button at the window's right edge (the sidebar button before it
+                // would otherwise pull it to the left).
+                if #available(macOS 26, *) { ToolbarSpacer(.flexible) }
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        model.showingContactInfo.toggle()
+                    } label: {
+                        Label(room.isDm ? "Contact Info" : "Chat Info", systemImage: "info.circle")
+                    }
+                    .help(room.isDm ? "Show contact info, media, files and links" : "Show chat info, media, files and links")
+                    .keyboardShortcut("i", modifiers: [.command])
+                }
+            }
     }
 }
 
@@ -171,7 +184,9 @@ private struct MessageList: View {
         // loop forever.
         .defaultScrollAnchor(.top, for: .sizeChanges)
         .onScrollGeometryChange(for: ScrollMetrics.self) { geo in
-            ScrollMetrics(distance: max(0, geo.contentSize.height - geo.contentOffset.y - geo.containerSize.height),
+            // The visible rect accounts for the toolbar's inset over the top of the list, which
+            // the raw offset doesn't.
+            ScrollMetrics(distance: max(0, geo.contentSize.height - geo.visibleRect.maxY),
                           contentHeight: geo.contentSize.height, containerHeight: geo.containerSize.height)
         } action: { old, new in
             // Each state write below is guarded so scrolling only touches state when something
@@ -217,6 +232,12 @@ private struct MessageList: View {
             }
         }
         .animation(.snappy(duration: 0.2), value: showJumpButton)
+        // Takes whatever space it's given without measuring the messages. The window works out
+        // its minimum size from the whole view on every change, and a scroll view answers by
+        // measuring its content: slow, and with a lazy stack it once froze the app for good.
+        // The stack's size is only an estimate that changes as rows are prefetched; each change
+        // moved the window's minimum size, which laid the list out again, which prefetched again.
+        .modifier(TakesOfferedSpace())
     }
 
     /// The rows to show, worked out in one pass over the messages.
@@ -261,6 +282,37 @@ private struct MessageList: View {
             follow.pending = false
             if stickToBottom { scrollPosition.scrollTo(edge: .bottom) }
         }
+    }
+}
+
+/// Sizes its content to exactly the space offered, without asking the content how big it wants
+/// to be. See `MessageList`.
+private struct TakesOfferedSpace: ViewModifier {
+    func body(content: Content) -> some View {
+        OfferedSpaceLayout { content }
+    }
+}
+
+private struct OfferedSpaceLayout: Layout {
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        // An open-ended offer (nil or infinite) gets a modest size rather than a measurement.
+        CGSize(width: Self.finite(proposal.width, 320), height: Self.finite(proposal.height, 320))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        for view in subviews { view.place(at: bounds.origin, proposal: ProposedViewSize(bounds.size)) }
+    }
+
+    // No alignment guides of its own. The default works them out by placing the content, which
+    // would lay every message out again.
+    func explicitAlignment(of guide: HorizontalAlignment, in bounds: CGRect, proposal: ProposedViewSize,
+                           subviews: Subviews, cache: inout ()) -> CGFloat? { nil }
+    func explicitAlignment(of guide: VerticalAlignment, in bounds: CGRect, proposal: ProposedViewSize,
+                           subviews: Subviews, cache: inout ()) -> CGFloat? { nil }
+
+    private static func finite(_ value: CGFloat?, _ fallback: CGFloat) -> CGFloat {
+        guard let value, value.isFinite else { return fallback }
+        return value
     }
 }
 
@@ -964,3 +1016,4 @@ private struct ScrollToBottomButton: View {
         .help("Scroll to the newest message")
     }
 }
+

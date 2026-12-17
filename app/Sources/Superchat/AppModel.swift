@@ -34,7 +34,9 @@ final class AppModel {
             guard selectedRoomID != oldValue else { return }
             replyingTo = nil
             editing = nil
-            receipts = []
+            // The previous chat stays on screen until the new one's first page is here, then
+            // both swap at once: no blank frame in between.
+            earlyMessages = []
             stopTyping()
             Task { await loadMessages() }
         }
@@ -57,7 +59,13 @@ final class AppModel {
     }
     /// Bumped to put the cursor in the composer (e.g. after choosing Reply on a message).
     var composerFocusRequest = 0
+    /// The shown chat's messages (the `loadedRoomID` chat, which lags the selection while the
+    /// newly selected chat's first page loads).
     private(set) var messages: [Message] = []
+    /// The chat on screen: the one whose first page `messages` holds.
+    private(set) var loadedRoomID: String?
+    /// Messages of the selected chat that arrived as events before its first page did.
+    @ObservationIgnored private var earlyMessages: [Message] = []
     private(set) var hasOlderMessages = true
     /// Whether the contact panel is open beside the chat. It stays open across chats.
     var showingContactInfo = UserDefaults.standard.bool(forKey: "showingContactInfo") {
@@ -160,6 +168,8 @@ final class AppModel {
     }
 
     var selectedRoom: Room? { selectedRoomID.flatMap { roomsByID[$0] } }
+    /// The chat on screen. Lags `selectedRoom` for the few milliseconds its first page takes.
+    var shownRoom: Room? { selectedRoomID == nil ? nil : loadedRoomID.flatMap { roomsByID[$0] } }
 
     func unreadCount(_ filter: InboxFilter) -> Int {
         roomsByID.values.filter { room in
@@ -191,22 +201,42 @@ final class AppModel {
     func loadMessages() async {
         guard let roomID = selectedRoomID else {
             messages = []
+            receipts = []
+            loadedRoomID = nil
             return
         }
         do {
+            // Messages and read receipts arrive together, so the list is laid out only once.
+            async let fetchedReceipts: [ReadReceipt]? = try? core.call("room.receipts", ["room_id": roomID])
             let page: [Message] = try await core.call("messages.list", ["room_id": roomID, "limit": 50])
+            let r = await fetchedReceipts
             guard selectedRoomID == roomID else { return }
-            messages = page
-            hasOlderMessages = page.count == 50
-            if let r: [ReadReceipt] = try? await core.call("room.receipts", ["room_id": roomID]), selectedRoomID == roomID {
-                receipts = r
+            if loadedRoomID == roomID {
+                messages = page  // a reload (the timeline was reset)
+            } else {
+                // Keep anything that arrived as an event while the first page was loading.
+                let paged = Set(page.map(\.id))
+                let early = earlyMessages.filter { !paged.contains($0.id) }
+                earlyMessages = []
+                messages = early.isEmpty ? page : (page + early).sorted { ($0.ts, $0.row) < ($1.ts, $1.row) }
             }
+            hasOlderMessages = page.count == 50
+            receipts = r ?? []
+            loadedRoomID = roomID
             await markRead(roomID)
-        } catch { report(error) }
+        } catch {
+            report(error)
+            // Show the chat anyway (empty), rather than leaving the previous one up.
+            if selectedRoomID == roomID, loadedRoomID != roomID {
+                messages = []
+                receipts = []
+                loadedRoomID = roomID
+            }
+        }
     }
 
     func loadOlderMessages() async {
-        guard let roomID = selectedRoomID, let first = messages.first else { return }
+        guard let roomID = loadedRoomID, roomID == selectedRoomID, let first = messages.first else { return }
         do {
             let page: [Message] = try await core.call("messages.list", [
                 "room_id": roomID, "limit": 50, "before_ts": first.ts, "before_row": first.row,
@@ -316,7 +346,7 @@ final class AppModel {
     }
 
     func send(_ text: String, replyTo: String? = nil) async {
-        guard let roomID = selectedRoomID else { return }
+        guard let roomID = shownRoom?.id else { return }
         stopTyping()
         var params: [String: Any] = ["room_id": roomID, "text": text]
         if let replyTo { params["reply_to"] = replyTo }
@@ -413,6 +443,14 @@ final class AppModel {
                 }
             }
             guard let roomID = event.roomId, roomID == selectedRoomID else { return }
+            guard loadedRoomID == roomID else {
+                // Its first page is still loading: hold these until it's here.
+                for msg in event.messages ?? [] {
+                    earlyMessages.removeAll { $0.id == msg.id }
+                    earlyMessages.append(msg)
+                }
+                return
+            }
             var changed = false
             for msg in event.messages ?? [] {
                 if let i = messages.lastIndex(where: { $0.id == msg.id }) {
@@ -432,7 +470,7 @@ final class AppModel {
         case "typing":
             if let roomID = event.roomId, let t = event.typing { updateTyping(t, in: roomID) }
         case "receipts":
-            if let roomID = event.roomId, roomID == selectedRoomID { receipts = event.receipts ?? [] }
+            if let roomID = event.roomId, roomID == selectedRoomID, roomID == loadedRoomID { receipts = event.receipts ?? [] }
         case "timeline_reset":
             if event.roomId == selectedRoomID { Task { await loadMessages() } }
         case "networks":
@@ -496,7 +534,7 @@ extension AppModel {
     /// Called as the composer's text changes: tells the network you're typing, and that you
     /// stopped once the text is cleared or you pause for a few seconds.
     func composerChanged(_ text: String) {
-        guard let roomID = selectedRoomID else { return }
+        guard let roomID = shownRoom?.id else { return }
         if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             stopTyping()
             return
