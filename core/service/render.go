@@ -67,6 +67,14 @@ type Message struct {
 	Reactions   []Reaction `json:"reactions"`
 	Status      string     `json:"status"`
 	Error       string     `json:"error,omitempty"`
+	// What the network lets you still do to your own message. The deadlines are in
+	// milliseconds since the epoch, 0 when there is none.
+	CanEdit        bool  `json:"can_edit,omitempty"`
+	EditDeadline   int64 `json:"edit_deadline,omitempty"`
+	CanDelete      bool  `json:"can_delete,omitempty"`
+	DeleteDeadline int64 `json:"delete_deadline,omitempty"`
+	// Why your last edit or delete of this message failed, if it did.
+	ActionError string `json:"action_error,omitempty"`
 }
 
 type Media struct {
@@ -87,12 +95,31 @@ type Reaction struct {
 }
 
 type nameCache struct {
-	svc   *Service
-	names map[id.UserID][2]string
+	svc      *Service
+	names    map[id.UserID][2]string
+	features map[id.RoomID]*event.RoomFeatures
+}
+
+// roomFeatures returns what the network supports in a room (nil if it hasn't said).
+func (nc *nameCache) roomFeatures(ctx context.Context, roomID id.RoomID) *event.RoomFeatures {
+	if f, ok := nc.features[roomID]; ok {
+		return f
+	}
+	var raw string
+	var f *event.RoomFeatures
+	if nc.svc.Store.DB.QueryRow(ctx, `SELECT content FROM state WHERE room_id=$1 AND type=$2 LIMIT 1`,
+		roomID, event.StateBeeperRoomFeatures.Type).Scan(&raw) == nil {
+		f = &event.RoomFeatures{}
+		if json.Unmarshal([]byte(raw), f) != nil {
+			f = nil
+		}
+	}
+	nc.features[roomID] = f
+	return f
 }
 
 func (svc *Service) newNameCache() *nameCache {
-	return &nameCache{svc: svc, names: make(map[id.UserID][2]string)}
+	return &nameCache{svc: svc, names: make(map[id.UserID][2]string), features: make(map[id.RoomID]*event.RoomFeatures)}
 }
 
 // get returns a user's display name and avatar path in a room.
@@ -264,11 +291,25 @@ func (svc *Service) renderMessage(ctx context.Context, e *local.StoredEvent, nam
 	}
 	reactions := make(map[string]*Reaction)
 	var order []string
+	edits := 0
 	for _, r := range related {
 		switch r.RelType {
+		case "redaction":
+			// Only failed deletes are listed (a successful one deletes the message).
+			if r.Sender == local.Me && r.Status == "failed" {
+				m.ActionError = "Couldn't delete: " + r.StatusError
+			}
 		case string(event.RelReplace):
 			if r.Sender != e.Sender {
 				continue
+			}
+			if r.Sender == local.Me {
+				if r.Status == "failed" {
+					m.ActionError = "Couldn't edit: " + r.StatusError
+					continue
+				}
+				m.ActionError = ""
+				edits++
 			}
 			var edit event.MessageEventContent
 			if jsonv2.Unmarshal(r.Content, &edit) == nil && edit.NewContent != nil {
@@ -312,6 +353,9 @@ func (svc *Service) renderMessage(ctx context.Context, e *local.StoredEvent, nam
 	}
 	for _, key := range order {
 		m.Reactions = append(m.Reactions, *reactions[key])
+	}
+	if m.IsMine && e.Status == "sent" {
+		svc.setAllowedActions(ctx, m, e, &content, edits, names)
 	}
 	m.MsgType = string(content.MsgType)
 	m.Body = content.Body
@@ -357,4 +401,28 @@ func (svc *Service) renderMessage(ctx context.Context, e *local.StoredEvent, nam
 		}
 	}
 	return m
+}
+
+// setAllowedActions fills in whether your own sent message can still be edited or deleted,
+// going by what the network says it supports in that chat. Only plain text can be edited.
+func (svc *Service) setAllowedActions(ctx context.Context, m *Message, e *local.StoredEvent,
+	content *event.MessageEventContent, edits int, names *nameCache) {
+	f := names.roomFeatures(ctx, e.RoomID)
+	if f == nil {
+		return
+	}
+	isText := content.URL == "" && content.File == nil && e.Type == event.EventMessage &&
+		(content.MsgType == event.MsgText || content.MsgType == event.MsgNotice || content.MsgType == event.MsgEmote)
+	if f.Edit >= event.CapLevelPartialSupport && isText && (f.EditMaxCount == 0 || edits < f.EditMaxCount) {
+		m.CanEdit = true
+		if age := f.EditMaxAge.Get(); age > 0 {
+			m.EditDeadline = e.TS + age.Milliseconds()
+		}
+	}
+	if f.Delete >= event.CapLevelPartialSupport {
+		m.CanDelete = true
+		if age := f.DeleteMaxAge.Get(); age > 0 {
+			m.DeleteDeadline = e.TS + age.Milliseconds()
+		}
+	}
 }

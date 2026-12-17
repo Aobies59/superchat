@@ -149,7 +149,12 @@ func (c *Connector) SendMessageStatus(ctx context.Context, ms *bridgev2.MessageS
 	}
 	e, _ := c.Store.GetEvent(ctx, info.SourceEventID)
 	if e != nil && e.RelatesTo != "" {
-		c.Store.Hub.MessagesChanged(info.RoomID, e.RelatesTo)
+		// The message it acts on, or for a removed reaction, the message that was reacted to.
+		target := e.RelatesTo
+		if t, _ := c.Store.GetEvent(ctx, target); t != nil && t.RelatesTo != "" {
+			target = t.RelatesTo
+		}
+		c.Store.Hub.MessagesChanged(info.RoomID, target)
 	} else {
 		c.Store.Hub.MessagesChanged(info.RoomID, info.SourceEventID)
 	}

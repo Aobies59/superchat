@@ -199,8 +199,26 @@ struct Message: Decodable, Identifiable, Hashable {
     var reactions: [Reaction]
     var status: String
     var error: String?
+    /// Whether the network lets you edit or delete your own message, and until when
+    /// (milliseconds since the epoch; none when nil).
+    var canEdit: Bool?
+    var editDeadline: Int64?
+    var canDelete: Bool?
+    var deleteDeadline: Int64?
+    /// Why your last edit or delete of this message failed.
+    var actionError: String?
 
     var date: Date { Date(timeIntervalSince1970: TimeInterval(ts) / 1000) }
+
+    /// Whether Edit should be offered now.
+    var isEditable: Bool { canEdit == true && !deleted && Self.before(editDeadline) }
+    /// Whether Delete should be offered now.
+    var isDeletable: Bool { canDelete == true && !deleted && Self.before(deleteDeadline) }
+
+    private static func before(_ deadline: Int64?) -> Bool {
+        guard let deadline, deadline > 0 else { return true }
+        return Date().timeIntervalSince1970 * 1000 < Double(deadline)
+    }
 }
 
 struct Media: Decodable, Hashable {

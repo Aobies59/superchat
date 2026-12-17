@@ -421,6 +421,11 @@ func isTimelineType(t event.Type) bool {
 
 func (s *Store) setEventStatus(ctx context.Context, evtID id.EventID, status, errMsg string) error {
 	_, err := s.DB.Exec(ctx, `UPDATE events SET status=$2, status_error=$3 WHERE event_id=$1`, evtID, status, errMsg)
+	if err == nil && status == "failed" {
+		// A delete the network refused: what it deleted (shown as deleted right away) comes back.
+		_, err = s.DB.Exec(ctx, `UPDATE events SET redacted=0 WHERE event_id=(
+			SELECT relates_to FROM events WHERE event_id=$1 AND rel_type='redaction')`, evtID)
+	}
 	return err
 }
 
@@ -495,7 +500,8 @@ func (s *Store) Related(ctx context.Context, ids []id.EventID) ([]*StoredEvent, 
 		marks[i] = fmt.Sprintf("$%d", i+1)
 	}
 	return s.queryEvents(ctx, `SELECT `+eventColumns+` FROM events
-		WHERE relates_to IN (`+strings.Join(marks, ",")+`) AND rel_type IN ('m.replace','m.annotation') AND redacted=0
+		WHERE relates_to IN (`+strings.Join(marks, ",")+`) AND redacted=0
+		AND (rel_type IN ('m.replace','m.annotation') OR (rel_type='redaction' AND status='failed'))
 		ORDER BY ts ASC, rowid ASC`, args...)
 }
 

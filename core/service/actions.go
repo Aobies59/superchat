@@ -90,9 +90,9 @@ func (svc *Service) SendText(ctx context.Context, p SendParams) (id.EventID, err
 }
 
 func (svc *Service) Edit(ctx context.Context, roomID id.RoomID, target id.EventID, text string) (id.EventID, error) {
-	content := &event.MessageEventContent{MsgType: event.MsgText, Body: "* " + text}
+	// SetEdit keeps this as the new content and adds the "* " fallback itself.
+	content := &event.MessageEventContent{MsgType: event.MsgText, Body: text}
 	content.SetEdit(target)
-	content.NewContent = &event.MessageEventContent{MsgType: event.MsgText, Body: text}
 	return svc.sendAsMe(ctx, roomID, event.EventMessage, content)
 }
 

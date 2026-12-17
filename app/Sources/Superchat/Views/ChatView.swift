@@ -304,6 +304,19 @@ private struct Composer: View {
 
     var body: some View {
         VStack(spacing: 6) {
+            if let editing = model.editing {
+                HStack {
+                    Rectangle().fill(Color.accentColor).frame(width: 3)
+                    VStack(alignment: .leading) {
+                        Text("Editing message").font(.caption.bold())
+                        Text(editing.body).font(.caption).lineLimit(1).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button { model.editing = nil } label: { Image(systemName: "xmark.circle.fill") }
+                        .buttonStyle(.borderless)
+                }
+                .frame(height: 32)
+            }
             if let replyTo = model.replyingTo {
                 HStack {
                     Rectangle().fill(Color.accentColor).frame(width: 3)
@@ -327,6 +340,12 @@ private struct Composer: View {
                     .focused($focused)
                     .onSubmit(send)
                     .onChange(of: draft) { _, text in model.composerChanged(text) }
+                    // ↑ in an empty field edits your last message, as in most chat apps.
+                    .onKeyPress(.upArrow) {
+                        guard draft.isEmpty, model.editing == nil, let last = model.lastEditableMessage else { return .ignored }
+                        model.startEditing(last)
+                        return .handled
+                    }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
                     .background(RoundedRectangle(cornerRadius: 18).fill(.quaternary.opacity(0.6)))
@@ -349,6 +368,14 @@ private struct Composer: View {
         }
         // Reply (from a message's menu) puts the cursor here.
         .onChange(of: model.composerFocusRequest) { focused = true }
+        // Editing puts the message's text in the field; leaving edit mode clears it.
+        .onChange(of: model.editing?.id) { old, new in
+            if let editing = model.editing {
+                draft = editing.body
+            } else if old != nil, new == nil {
+                draft = ""
+            }
+        }
     }
 
     /// Pasting an image or files (⌘V or Edit ▸ Paste) attaches them; text pastes as usual.
@@ -364,6 +391,14 @@ private struct Composer: View {
 
     private func send() {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let editing = model.editing {
+            guard !text.isEmpty else { return }
+            model.editing = nil  // also clears the field
+            if text != editing.body.trimmingCharacters(in: .whitespacesAndNewlines) {
+                Task { await model.edit(editing, to: text) }
+            }
+            return
+        }
         let files = attachments
         guard !text.isEmpty || !files.isEmpty else { return }
         draft = ""
@@ -425,6 +460,12 @@ private struct MessageRow: View {
                     Text(message.senderName).font(.caption.bold()).foregroundStyle(AvatarView.color(for: message.senderName))
                 }
                 bubble
+                if let problem = message.actionError {
+                    Label(problem, systemImage: "exclamationmark.circle.fill")
+                        .font(.caption2)
+                        .foregroundStyle(.red)
+                        .lineLimit(2)
+                }
                 if !message.reactions.isEmpty {
                     HStack(spacing: 4) {
                         ForEach(message.reactions, id: \.key) { r in
@@ -450,6 +491,15 @@ private struct MessageRow: View {
                 ForEach(["👍", "❤️", "😂", "😮", "😢", "🙏"], id: \.self) { e in
                     Button(e) { Task { await model.toggleReaction(message, key: e) } }
                 }
+            }
+            if message.isMine && (message.isEditable || message.isDeletable) {
+                if message.isEditable {
+                    Button("Edit") { model.startEditing(message) }
+                }
+                if message.isDeletable {
+                    Button("Delete for Everyone…", role: .destructive) { model.confirmDelete(message) }
+                }
+                Divider()
             }
             if message.isMine && message.status == "failed" {
                 Button("Retry Sending") { Task { await model.retrySend(message) } }

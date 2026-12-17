@@ -33,6 +33,7 @@ final class AppModel {
         didSet {
             guard selectedRoomID != oldValue else { return }
             replyingTo = nil
+            editing = nil
             receipts = []
             stopTyping()
             Task { await loadMessages() }
@@ -47,7 +48,13 @@ final class AppModel {
     private var myTyping: (roomID: String, sentAt: Date)?
     private var myTypingStop: Task<Void, Never>?
     /// The message the composer is replying to, if any.
-    var replyingTo: Message?
+    var replyingTo: Message? {
+        didSet { if replyingTo != nil { editing = nil } }
+    }
+    /// Your message being edited in the composer, if any.
+    var editing: Message? {
+        didSet { if editing != nil { replyingTo = nil } }
+    }
     /// Bumped to put the cursor in the composer (e.g. after choosing Reply on a message).
     var composerFocusRequest = 0
     private(set) var messages: [Message] = []
@@ -61,7 +68,7 @@ final class AppModel {
 
     /// Whether Esc has something to do in the main window (sheets handle their own Esc).
     var canEscape: Bool {
-        !showingAccounts && !showingAddAccount && (isSearching || replyingTo != nil || selectedRoomID != nil)
+        !showingAccounts && !showingAddAccount && (isSearching || replyingTo != nil || editing != nil || selectedRoomID != nil)
     }
 
     /// Esc steps back one level: clears the search, then cancels a reply, then closes the chat
@@ -71,6 +78,8 @@ final class AppModel {
             searchText = ""
         } else if replyingTo != nil {
             replyingTo = nil
+        } else if editing != nil {
+            editing = nil
         } else {
             selectedRoomID = nil
         }
@@ -320,6 +329,42 @@ final class AppModel {
         if let caption { params["caption"] = caption }
         if let replyTo { params["reply_to"] = replyTo }
         do { _ = try await core.callRaw("message.send_file", params) } catch { report(error) }
+    }
+
+    /// Puts your message in the composer to be edited.
+    func startEditing(_ message: Message) {
+        guard message.isEditable else { return }
+        editing = message
+        composerFocusRequest += 1
+    }
+
+    /// Your latest message that can still be edited (for ↑ in an empty composer).
+    var lastEditableMessage: Message? {
+        messages.last { $0.isMine && $0.isEditable }
+    }
+
+    func edit(_ message: Message, to text: String) async {
+        stopTyping()
+        do {
+            _ = try await core.callRaw("message.edit", ["room_id": message.roomId, "event_id": message.id, "text": text])
+        } catch { report(error) }
+    }
+
+    /// Asks, then deletes your message for everyone in the chat, on the network too.
+    func confirmDelete(_ message: Message) {
+        let alert = NSAlert()
+        alert.messageText = "Delete this message for everyone?"
+        let networkName = roomsByID[message.roomId].flatMap { network($0.network)?.name }
+        alert.informativeText = "It will also be deleted on \(networkName ?? "the network")."
+        alert.addButton(withTitle: "Delete").hasDestructiveAction = true
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        if editing?.id == message.id { editing = nil }
+        Task {
+            do {
+                _ = try await core.callRaw("message.delete", ["room_id": message.roomId, "event_id": message.id])
+            } catch { report(error) }
+        }
     }
 
     func toggleReaction(_ message: Message, key: String) async {
