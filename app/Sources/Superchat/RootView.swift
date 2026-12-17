@@ -200,7 +200,6 @@ private struct ChatList: View {
 }
 
 private struct ChatRow: View {
-    @Environment(AppModel.self) private var model
     let room: Room
     /// Marks chats that live outside the inbox (archive, low priority), for search results.
     var showsLocation = false
@@ -223,11 +222,7 @@ private struct ChatRow: View {
                     Text(Self.shortTime(room.lastDate)).font(.caption).foregroundStyle(.secondary)
                 }
                 HStack {
-                    if let typing = model.typingText(for: room) {
-                        Text(typing).font(.callout).italic().foregroundStyle(.tint).lineLimit(2)
-                    } else {
-                        Text(previewText).font(.callout).foregroundStyle(.secondary).lineLimit(2)
-                    }
+                    ChatRowPreview(roomID: room.id, isDm: room.isDm, preview: previewText)
                     Spacer()
                     if room.pinned { Image(systemName: "pin.fill").font(.caption2).foregroundStyle(.secondary) }
                     if room.unread > 0 {
@@ -257,6 +252,23 @@ private struct ChatRow: View {
             return date.formatted(.dateTime.weekday(.abbreviated))
         }
         return date.formatted(date: .numeric, time: .omitted)
+    }
+}
+
+/// A chat's last message under its name, or "typing…" while someone is. Kept apart so a
+/// typing event (they come for every chat) redraws only this line, not every row.
+private struct ChatRowPreview: View {
+    @Environment(AppModel.self) private var model
+    let roomID: String
+    let isDm: Bool
+    let preview: String
+
+    var body: some View {
+        if let typing = model.typingText(roomID: roomID, isDm: isDm) {
+            Text(typing).font(.callout).italic().foregroundStyle(.tint).lineLimit(2)
+        } else {
+            Text(preview).font(.callout).foregroundStyle(.secondary).lineLimit(2)
+        }
     }
 }
 

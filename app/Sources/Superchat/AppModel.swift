@@ -40,12 +40,16 @@ final class AppModel {
     }
     /// Who is typing, per chat.
     private(set) var typing: [String: [TypingPerson]] = [:]
+    /// When each person's typing indicator expires, by "room|user".
+    @ObservationIgnored private var typingUntil: [String: Date] = [:]
     /// Other members' read positions in the open chat.
     private(set) var receipts: [ReadReceipt] = []
     private var myTyping: (roomID: String, sentAt: Date)?
     private var myTypingStop: Task<Void, Never>?
     /// The message the composer is replying to, if any.
     var replyingTo: Message?
+    /// Bumped to put the cursor in the composer (e.g. after choosing Reply on a message).
+    var composerFocusRequest = 0
     private(set) var messages: [Message] = []
     private(set) var hasOlderMessages = true
     /// Whether the contact panel is open beside the chat. It stays open across chats.
@@ -77,8 +81,7 @@ final class AppModel {
 
     init() {
         notifier = Notifier(model: self)
-        core.onEvent = { [weak self] data in
-            guard let event = try? CoreClient.decoder.decode(CoreEvent.self, from: data) else { return }
+        core.onEvent = { [weak self] event in
             Task { @MainActor in self?.handle(event) }
         }
         core.onDisconnect = { [weak self] in
@@ -349,28 +352,35 @@ final class AppModel {
                     roomsByID.removeValue(forKey: room.id)
                     if selectedRoomID == room.id { selectedRoomID = nil }
                 } else {
-                    if roomsByID[room.id]?.isUnread == true, !room.isUnread { notifier.clear(roomID: room.id) }
-                    roomsByID[room.id] = room
+                    let current = roomsByID[room.id]
+                    if current?.isUnread == true, !room.isUnread { notifier.clear(roomID: room.id) }
+                    // An update that changes nothing shouldn't redraw the chat list.
+                    if current != room { roomsByID[room.id] = room }
                 }
             }
         case "messages":
             for msg in event.messages ?? [] {
                 notifier.consider(msg, in: roomsByID[msg.roomId])
                 // A message from someone ends their typing indicator.
-                typing[msg.roomId]?.removeAll { $0.id == msg.sender }
+                if typing[msg.roomId]?.contains(where: { $0.id == msg.sender }) == true {
+                    typing[msg.roomId]?.removeAll { $0.id == msg.sender }
+                    if typing[msg.roomId]?.isEmpty == true { typing[msg.roomId] = nil }
+                }
             }
             guard let roomID = event.roomId, roomID == selectedRoomID else { return }
             var changed = false
             for msg in event.messages ?? [] {
-                if let i = messages.firstIndex(where: { $0.id == msg.id }) {
-                    messages[i] = msg
+                if let i = messages.lastIndex(where: { $0.id == msg.id }) {
+                    if messages[i] != msg { messages[i] = msg }
                 } else {
                     messages.append(msg)
                     changed = true
                 }
             }
             if changed {
-                messages.sort { ($0.ts, $0.row) < ($1.ts, $1.row) }
+                // New messages almost always arrive in order, so check before sorting.
+                let inOrder = zip(messages, messages.dropFirst()).allSatisfy { ($0.ts, $0.row) <= ($1.ts, $1.row) }
+                if !inOrder { messages.sort { ($0.ts, $0.row) < ($1.ts, $1.row) } }
                 // Only counts as read if the window is in front; otherwise it waits until it is.
                 if isLookingAt(roomID) { Task { await markRead(roomID) } }
             }
@@ -395,30 +405,40 @@ final class AppModel {
 struct TypingPerson: Identifiable, Equatable {
     var id: String
     var name: String
-    var until: Date
 }
 
 extension AppModel {
     fileprivate func updateTyping(_ t: TypingUpdate, in roomID: String) {
         var people = typing[roomID] ?? []
         people.removeAll { $0.id == t.userId }
+        let key = roomID + "|" + t.userId
         if t.typing {
-            // Networks resend typing while it continues; drop it if they go quiet.
+            // Networks resend typing while it continues; drop it if they go quiet. The deadline
+            // is kept outside the observed list, so a repeat only redraws if who is typing changed.
             let seconds = min(max(t.timeout ?? 6, 3), 30)
             let until = Date().addingTimeInterval(TimeInterval(seconds))
-            people.append(TypingPerson(id: t.userId, name: t.name ?? "", until: until))
+            typingUntil[key] = until
+            people.append(TypingPerson(id: t.userId, name: t.name ?? ""))
             Task { [weak self] in
                 try? await Task.sleep(for: .seconds(seconds))
-                self?.typing[roomID]?.removeAll { $0.id == t.userId && $0.until <= Date() }
+                guard let self, let deadline = self.typingUntil[key], deadline <= Date() else { return }
+                self.typingUntil[key] = nil
+                self.typing[roomID]?.removeAll { $0.id == t.userId }
+                if self.typing[roomID]?.isEmpty == true { self.typing[roomID] = nil }
             }
+        } else {
+            typingUntil[key] = nil
         }
-        typing[roomID] = people.isEmpty ? nil : people
+        let new = people.isEmpty ? nil : people
+        if typing[roomID]?.sorted(by: { $0.id < $1.id }) != new?.sorted(by: { $0.id < $1.id }) {
+            typing[roomID] = new
+        }
     }
 
     /// "Alex is typing…", or nil when nobody is.
-    func typingText(for room: Room) -> String? {
-        guard let people = typing[room.id], !people.isEmpty else { return nil }
-        if room.isDm { return "typing…" }
+    func typingText(roomID: String, isDm: Bool) -> String? {
+        guard let people = typing[roomID], !people.isEmpty else { return nil }
+        if isDm { return "typing…" }
         let names = people.map(\.name).filter { !$0.isEmpty }
         switch names.count {
         case 0: return "Someone is typing…"
@@ -458,17 +478,5 @@ extension AppModel {
 
     private func sendTyping(_ on: Bool, in roomID: String) {
         Task { _ = try? await core.callRaw("room.typing", ["room_id": roomID, "typing": on]) }
-    }
-
-    /// Who has read up to this message (and not past the next one), for the open chat.
-    func readers(of message: Message, next: Message?) -> [ReadReceipt] {
-        receipts.filter { r in
-            r.ts >= message.ts && (next == nil || r.ts < next!.ts)
-        }
-    }
-
-    /// Whether anyone else has read this (sent) message.
-    func isRead(_ message: Message) -> Bool {
-        receipts.contains { $0.ts >= message.ts }
     }
 }

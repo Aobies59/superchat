@@ -294,6 +294,7 @@ private struct DetailRow: View {
 private struct MediaTile: View {
     let message: Message
     @State private var videoThumb: NSImage?
+    @State private var loaded: NSImage?
 
     private var isVideo: Bool {
         message.msgtype == "m.video" || (message.media?.mime ?? "").hasPrefix("video/")
@@ -327,15 +328,22 @@ private struct MediaTile: View {
             .onTapGesture { if let media = message.media { MediaView.open(media) } }
             .help("\(message.senderName) · \(message.date.formatted(date: .abbreviated, time: .shortened))")
             .task(id: message.id) {
+                // Decoded off the main thread, so the grid scrolls without waiting for pictures.
+                if picture == nil {
+                    loaded = await ImageCache.loadThumbnail(source, maxPixels: 280)
+                }
                 guard isVideo, picture == nil, let path = message.media?.path else { return }
                 videoThumb = await VideoThumbnails.shared.thumbnail(path)
             }
     }
 
+    /// The still to show: a video's preview image, or the photo itself.
+    private var source: String? {
+        isVideo ? message.media?.thumb : message.media?.path ?? message.media?.thumb
+    }
+
     private var picture: NSImage? {
-        if let videoThumb { return videoThumb }
-        if isVideo { return ImageCache.thumbnail(message.media?.thumb, maxPixels: 280) }
-        return ImageCache.thumbnail(message.media?.path ?? message.media?.thumb, maxPixels: 280)
+        videoThumb ?? loaded ?? ImageCache.cachedThumbnail(source, maxPixels: 280)
     }
 
     private func duration(_ ms: Int) -> String {

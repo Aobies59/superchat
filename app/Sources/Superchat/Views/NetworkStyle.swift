@@ -80,13 +80,59 @@ enum ImageCache {
 
     private static var thumbs: [String: NSImage] = [:]
 
+    private static func key(_ path: String, _ maxPixels: Int) -> String { "\(maxPixels)|\(path)" }
+
     /// The image at `path` shrunk so its longer side is at most `maxPixels`, decoded once and
     /// kept. Drawing a full-size photo into a small bubble makes it decode and scale the whole
     /// picture as it scrolls into view, which stutters; a small ready-made copy doesn't.
+    /// This decodes on the calling (main) thread when it isn't cached yet: prefer
+    /// `loadThumbnail` where the view can show a placeholder of the right size meanwhile.
     static func thumbnail(_ path: String?, maxPixels: Int) -> NSImage? {
         guard let path, !path.isEmpty else { return nil }
-        let key = "\(maxPixels)|\(path)"
-        if let img = thumbs[key] { return img }
+        let k = key(path, maxPixels)
+        if let img = thumbs[k] { return img }
+        return store(Decoded(Self.decode(path, maxPixels: maxPixels)), key: k, path: path)
+    }
+
+    /// The thumbnail if it's already decoded, without doing any work.
+    static func cachedThumbnail(_ path: String?, maxPixels: Int) -> NSImage? {
+        guard let path, !path.isEmpty else { return nil }
+        return thumbs[key(path, maxPixels)]
+    }
+
+    /// Like `thumbnail`, but decodes off the main thread so scrolling never waits for it.
+    static func loadThumbnail(_ path: String?, maxPixels: Int) async -> NSImage? {
+        guard let path, !path.isEmpty else { return nil }
+        let k = key(path, maxPixels)
+        if let img = thumbs[k] { return img }
+        let decoded = await Task.detached(priority: .userInitiated) {
+            Decoded(Self.decode(path, maxPixels: maxPixels))
+        }.value
+        return store(decoded, key: k, path: path)
+    }
+
+    private static func store(_ decoded: Decoded, key k: String, path: String) -> NSImage? {
+        if let img = thumbs[k] { return img }
+        let img: NSImage
+        if let cg = decoded.image {
+            // Report the size in points at 2x so it lays out like the original would at this size.
+            img = NSImage(cgImage: cg, size: NSSize(width: CGFloat(cg.width) / 2, height: CGFloat(cg.height) / 2))
+        } else if let full = image(path) {
+            img = full  // e.g. formats ImageIO can't thumbnail; fall back to the original
+        } else {
+            return nil
+        }
+        thumbs[k] = img
+        return img
+    }
+
+    /// A decoded picture handed from the background decoder to the main thread.
+    private struct Decoded: @unchecked Sendable {
+        let image: CGImage?
+        init(_ image: CGImage?) { self.image = image }
+    }
+
+    private nonisolated static func decode(_ path: String, maxPixels: Int) -> CGImage? {
         let url = URL(fileURLWithPath: path) as CFURL
         guard let src = CGImageSourceCreateWithURL(url, nil) else { return nil }
         let opts: [CFString: Any] = [
@@ -95,32 +141,28 @@ enum ImageCache {
             kCGImageSourceShouldCacheImmediately: true,
             kCGImageSourceThumbnailMaxPixelSize: maxPixels,
         ]
-        let img: NSImage
-        if let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) {
-            // Report the size in points at 2x so it lays out like the original would at this size.
-            img = NSImage(cgImage: cg, size: NSSize(width: CGFloat(cg.width) / 2, height: CGFloat(cg.height) / 2))
-        } else if let full = image(path) {
-            img = full  // e.g. formats ImageIO can't thumbnail; fall back to the original
-        } else {
-            return nil
-        }
-        thumbs[key] = img
-        return img
+        return CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary)
     }
 }
 
-/// A round avatar with initials as fallback and an optional network badge.
+/// A round avatar with initials as fallback and an optional network badge. The picture is
+/// decoded at the size it's shown (not the full photo) and off the main thread.
 struct AvatarView: View {
     let name: String
     let path: String?
     var network: String? = nil
     var size: CGFloat = 40
+    @State private var loaded: NSImage?
+
+    /// Decoded size: enough for a sharp Retina avatar, in a few steps so sizes share copies.
+    private var pixels: Int { size <= 32 ? 64 : size <= 64 ? 128 : 256 }
 
     var body: some View {
+        let picture = ImageCache.cachedThumbnail(path, maxPixels: pixels) ?? loaded
         ZStack(alignment: .bottomTrailing) {
             Group {
-                if let img = ImageCache.image(path) {
-                    Image(nsImage: img).resizable().scaledToFill()
+                if let picture {
+                    Image(nsImage: picture).resizable().scaledToFill()
                 } else {
                     ZStack {
                         Circle().fill(Self.color(for: name).gradient)
@@ -138,6 +180,11 @@ struct AvatarView: View {
                         .stroke(Color(nsColor: .windowBackgroundColor), lineWidth: 2))
                     .offset(x: 3, y: 3)
             }
+        }
+        .task(id: path) {
+            loaded = nil
+            guard ImageCache.cachedThumbnail(path, maxPixels: pixels) == nil else { return }
+            loaded = await ImageCache.loadThumbnail(path, maxPixels: pixels)
         }
     }
 

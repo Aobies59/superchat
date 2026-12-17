@@ -2,39 +2,16 @@ import AVKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// A chat: messages with bubbles, reactions and a composer. Basic for now (milestone 2 polishes it).
+/// A chat: messages with bubbles, reactions and a composer.
+///
+/// The view is split so each part redraws only for its own changes: the message list doesn't
+/// redraw on every keystroke in the composer (the draft lives in `Composer`), and "typing…"
+/// events, which arrive for every chat, only redraw the small rows that show them.
 struct ChatView: View {
     @Environment(AppModel.self) private var model
     let room: Room
-    @State private var draft = ""
-    @FocusState private var composerFocused: Bool
-    /// Whether you're scrolled far enough up to show the scroll-to-bottom button. Only this
-    /// flag is kept, not the scroll offset itself: state that changes on every scrolled frame
-    /// would rebuild the whole message list on every frame and make scrolling stutter.
-    @State private var showJumpButton = false
-    /// Messages that arrived while scrolled up, shown on the scroll-to-bottom button.
-    @State private var unseenCount = 0
-    /// Whether the chat follows the newest message. Only your own scrolling changes it:
-    /// scrolling up turns it off, scrolling back to the bottom turns it on.
-    @State private var stickToBottom = true
-    @State private var scrollPosition = ScrollPosition(edge: .bottom)
-    /// Bookkeeping for following the bottom; a reference so changing it doesn't redraw.
-    @State private var follow = FollowState()
     /// Images and files pasted or dropped, waiting to be sent.
     @State private var attachments: [Attachment] = []
-    @State private var pasteOwner = UUID()
-
-    /// Scrolled up further than this shows the scroll-to-bottom button.
-    private static let buttonThreshold: CGFloat = 400
-    /// Within this of the bottom, new messages scroll into view on their own.
-    private static let followThreshold: CGFloat = 80
-    private static let bottomID = "bottom"
-
-    private struct ScrollMetrics: Equatable {
-        var distance: CGFloat
-        var contentHeight: CGFloat
-        var containerHeight: CGFloat
-    }
 
     /// The contact panel's width. It slides in over the chat; only once it's in place does the
     /// chat narrow to make room, in one step. Animating the chat's width instead re-wraps every
@@ -96,119 +73,177 @@ struct ChatView: View {
 
     private var chat: some View {
         VStack(spacing: 0) {
-            ScrollViewReader { _ in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 2) {
-                        if model.hasOlderMessages && !model.messages.isEmpty {
-                            Button("Load earlier messages") { Task { await model.loadOlderMessages() } }
-                                .buttonStyle(.link)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 8)
-                        }
-                        let messages = model.messages
-                        let byID = Dictionary(messages.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
-                        // One view per message (its day divider and read-by row inside it): the
-                        // lazy stack can then lay out only what's on screen instead of working out
-                        // how many views every message makes.
-                        ForEach(Array(messages.enumerated()), id: \.element.id) { i, msg in
-                            let prev = i > 0 ? messages[i - 1] : nil
-                            VStack(alignment: .leading, spacing: 2) {
-                                if prev == nil || !Calendar.current.isDate(prev!.date, inSameDayAs: msg.date) {
-                                    DayDivider(date: msg.date)
-                                }
-                                MessageRow(message: msg, room: room,
-                                           showSender: !room.isDm && !msg.isMine && prev?.sender != msg.sender,
-                                           repliedTo: msg.replyTo.flatMap { byID[$0] },
-                                           onReply: { model.replyingTo = msg; composerFocused = true })
-                                if !room.isDm {
-                                    let readers = model.readers(of: msg, next: i + 1 < messages.count ? messages[i + 1] : nil)
-                                    if !readers.isEmpty { ReadersRow(readers: readers) }
-                                }
-                            }
-                            .id(msg.id)
-                        }
-                        if let typing = model.typingText(for: room) {
-                            TypingRow(text: typing)
-                        }
-                        Color.clear.frame(height: 1).id(Self.bottomID)
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 12)
-                }
-                .scrollPosition($scrollPosition)
-                .defaultScrollAnchor(.bottom, for: .initialOffset)
-                .defaultScrollAnchor(.bottom, for: .alignment)
-                // Growth keeps the top in place (so what you're reading stays put while scrolled
-                // up); following the bottom is done below. The scroll view's own "keep the
-                // bottom" anchor isn't used: it ignores a message that grows in place (a
-                // transcript, an image loading), and combined with jumps of our own it fought
-                // over the position and could loop forever.
-                .defaultScrollAnchor(.top, for: .sizeChanges)
-                .onScrollGeometryChange(for: ScrollMetrics.self) { geo in
-                    ScrollMetrics(distance: max(0, geo.contentSize.height - geo.contentOffset.y - geo.containerSize.height),
-                                  contentHeight: geo.contentSize.height, containerHeight: geo.containerSize.height)
-                } action: { old, new in
-                    // Each state write below is guarded so scrolling only touches state when
-                    // something actually flips.
-                    let show = new.distance > Self.buttonThreshold
-                    if show != showJumpButton { showJumpButton = show }
-                    if new.contentHeight == old.contentHeight && new.containerHeight == old.containerHeight {
-                        // Only the scroll position moved, so this is scrolling (yours, or a jump
-                        // to the bottom). Moving up away from the bottom stops following.
-                        if new.distance < Self.followThreshold {
-                            if !stickToBottom { stickToBottom = true }
-                            if unseenCount != 0 { unseenCount = 0 }
-                        } else if new.distance > old.distance, stickToBottom {
-                            stickToBottom = false
-                        }
-                    } else if stickToBottom, new.distance > 0.5 {
-                        // Something grew or shrank (a message, the typing dots, an image or a
-                        // transcript, the composer) while following: back to the very bottom.
-                        followBottom()
-                    }
-                }
-                .onChange(of: model.messages.last?.id) { old, last in
-                    guard last != nil, old != nil else { return }
-                    if model.messages.last?.isMine == true {
-                        // Sending always brings you back down.
-                        if !stickToBottom {
-                            stickToBottom = true
-                            scrollPosition.scrollTo(edge: .bottom)
-                        }
-                    } else if !stickToBottom {
-                        unseenCount += 1
-                    }
-                }
-                .onChange(of: room.id) {
-                    AudioPlayback.shared.stop()
-                    stickToBottom = true
-                    unseenCount = 0
-                }
-                .overlay(alignment: .bottomTrailing) {
-                    if showJumpButton {
-                        ScrollToBottomButton(unseen: unseenCount) {
-                            stickToBottom = true
-                            unseenCount = 0
-                            withAnimation { scrollPosition.scrollTo(edge: .bottom) }
-                        }
-                        .padding(16)
-                        .transition(.scale(scale: 0.6).combined(with: .opacity))
-                    }
-                }
-                .animation(.snappy(duration: 0.2), value: showJumpButton)
-            }
+            MessageList(roomID: room.id, isDm: room.isDm)
             if let problem = accountProblem {
                 AccountProblemBanner(network: room.network, networkName: model.network(room.network)?.name ?? room.network,
                                      message: problem)
             }
             Divider()
-            composer
+            Composer(roomID: room.id, attachments: $attachments)
         }
         .dropDestination(for: URL.self) { urls, _ in
             let files = urls.filter(\.isFileURL).map(Attachment.init(file:))
             attachments.append(contentsOf: files)
             return !files.isEmpty
         }
+    }
+
+    /// Why this chat's account can't send right now (e.g. Discord wants its new terms
+    /// accepted), or nil while it works. Connecting and syncing aren't problems.
+    private var accountProblem: String? {
+        guard let acct = model.network(room.network)?.accounts.first(where: { $0.id == room.accountId }) else { return nil }
+        switch acct.state {
+        case "CONNECTED", "BACKFILLING", "CONNECTING", "STARTING", "": return nil
+        default: return acct.message?.isEmpty == false ? acct.message : "This account is disconnected."
+        }
+    }
+}
+
+/// What one message row shows, worked out once per list update so each row is a plain value
+/// and SwiftUI can skip redrawing rows that didn't change.
+private struct MessageItem: Identifiable, Equatable {
+    let message: Message
+    let showsDay: Bool
+    let showSender: Bool
+    let repliedTo: Message?
+    let readers: [ReadReceipt]
+    let isRead: Bool
+    var id: String { message.id }
+}
+
+/// The scrolling list of messages, which follows the newest one unless you scroll up.
+private struct MessageList: View {
+    @Environment(AppModel.self) private var model
+    let roomID: String
+    let isDm: Bool
+    /// Whether you're scrolled far enough up to show the scroll-to-bottom button. Only this
+    /// flag is kept, not the scroll offset itself: state that changes on every scrolled frame
+    /// would rebuild the whole message list on every frame and make scrolling stutter.
+    @State private var showJumpButton = false
+    /// Messages that arrived while scrolled up, shown on the scroll-to-bottom button.
+    @State private var unseenCount = 0
+    /// Whether the chat follows the newest message. Only your own scrolling changes it:
+    /// scrolling up turns it off, scrolling back to the bottom turns it on.
+    @State private var stickToBottom = true
+    @State private var scrollPosition = ScrollPosition(edge: .bottom)
+    /// Bookkeeping for following the bottom; a reference so changing it doesn't redraw.
+    @State private var follow = FollowState()
+
+    /// Scrolled up further than this shows the scroll-to-bottom button.
+    private static let buttonThreshold: CGFloat = 400
+    /// Within this of the bottom, new messages scroll into view on their own.
+    private static let followThreshold: CGFloat = 80
+
+    private struct ScrollMetrics: Equatable {
+        var distance: CGFloat
+        var contentHeight: CGFloat
+        var containerHeight: CGFloat
+    }
+
+    var body: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 2) {
+                if model.hasOlderMessages && !model.messages.isEmpty {
+                    Button("Load earlier messages") { Task { await model.loadOlderMessages() } }
+                        .buttonStyle(.link)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                }
+                // One view per message (its day divider and read-by row inside it): the lazy
+                // stack can then lay out only what's on screen.
+                ForEach(items) { item in
+                    MessageCell(item: item, isDm: isDm).equatable()
+                }
+                TypingFooter(roomID: roomID, isDm: isDm)
+                Color.clear.frame(height: 1)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+        }
+        .scrollPosition($scrollPosition)
+        .defaultScrollAnchor(.bottom, for: .initialOffset)
+        .defaultScrollAnchor(.bottom, for: .alignment)
+        // Growth keeps the top in place (so what you're reading stays put while scrolled up);
+        // following the bottom is done below. The scroll view's own "keep the bottom" anchor
+        // isn't used: it ignores a message that grows in place (a transcript, an image
+        // loading), and combined with jumps of our own it fought over the position and could
+        // loop forever.
+        .defaultScrollAnchor(.top, for: .sizeChanges)
+        .onScrollGeometryChange(for: ScrollMetrics.self) { geo in
+            ScrollMetrics(distance: max(0, geo.contentSize.height - geo.contentOffset.y - geo.containerSize.height),
+                          contentHeight: geo.contentSize.height, containerHeight: geo.containerSize.height)
+        } action: { old, new in
+            // Each state write below is guarded so scrolling only touches state when something
+            // actually flips.
+            let show = new.distance > Self.buttonThreshold
+            if show != showJumpButton { showJumpButton = show }
+            if new.contentHeight == old.contentHeight && new.containerHeight == old.containerHeight {
+                // Only the scroll position moved, so this is scrolling (yours, or a jump to the
+                // bottom). Moving up away from the bottom stops following.
+                if new.distance < Self.followThreshold {
+                    if !stickToBottom { stickToBottom = true }
+                    if unseenCount != 0 { unseenCount = 0 }
+                } else if new.distance > old.distance, stickToBottom {
+                    stickToBottom = false
+                }
+            } else if stickToBottom, new.distance > 0.5 {
+                // Something grew or shrank (a message, the typing dots, an image or a
+                // transcript, the composer) while following: back to the very bottom.
+                followBottom()
+            }
+        }
+        .onChange(of: model.messages.last?.id) { old, last in
+            guard last != nil, old != nil else { return }
+            if model.messages.last?.isMine == true {
+                // Sending always brings you back down.
+                if !stickToBottom {
+                    stickToBottom = true
+                    scrollPosition.scrollTo(edge: .bottom)
+                }
+            } else if !stickToBottom {
+                unseenCount += 1
+            }
+        }
+        .overlay(alignment: .bottomTrailing) {
+            if showJumpButton {
+                ScrollToBottomButton(unseen: unseenCount) {
+                    stickToBottom = true
+                    unseenCount = 0
+                    withAnimation { scrollPosition.scrollTo(edge: .bottom) }
+                }
+                .padding(16)
+                .transition(.scale(scale: 0.6).combined(with: .opacity))
+            }
+        }
+        .animation(.snappy(duration: 0.2), value: showJumpButton)
+    }
+
+    /// The rows to show, worked out in one pass over the messages.
+    private var items: [MessageItem] {
+        let messages = model.messages
+        let receipts = model.receipts
+        var byID: [String: Message] = [:]
+        byID.reserveCapacity(messages.count)
+        for m in messages where byID[m.id] == nil { byID[m.id] = m }
+        let latestRead = receipts.map(\.ts).max()
+        let calendar = Calendar.current
+        var items: [MessageItem] = []
+        items.reserveCapacity(messages.count)
+        for (i, msg) in messages.enumerated() {
+            let prev = i > 0 ? messages[i - 1] : nil
+            let next = i + 1 < messages.count ? messages[i + 1] : nil
+            let readers: [ReadReceipt] = isDm || receipts.isEmpty ? [] : receipts.filter { r in
+                r.ts >= msg.ts && (next == nil || r.ts < next!.ts)
+            }
+            items.append(MessageItem(
+                message: msg,
+                showsDay: prev == nil || !calendar.isDate(prev!.date, inSameDayAs: msg.date),
+                showSender: !isDm && !msg.isMine && prev?.sender != msg.sender,
+                repliedTo: msg.replyTo.flatMap { byID[$0] },
+                readers: readers,
+                isRead: msg.isMine && (latestRead.map { $0 >= msg.ts } ?? false)))
+        }
+        return items
     }
 
     /// Scroll to the bottom on the next turn of the run loop, at most once per turn and at most
@@ -226,18 +261,47 @@ struct ChatView: View {
             if stickToBottom { scrollPosition.scrollTo(edge: .bottom) }
         }
     }
+}
 
-    /// Why this chat's account can't send right now (e.g. Discord wants its new terms
-    /// accepted), or nil while it works. Connecting and syncing aren't problems.
-    private var accountProblem: String? {
-        guard let acct = model.network(room.network)?.accounts.first(where: { $0.id == room.accountId }) else { return nil }
-        switch acct.state {
-        case "CONNECTED", "BACKFILLING", "CONNECTING", "STARTING", "": return nil
-        default: return acct.message?.isEmpty == false ? acct.message : "This account is disconnected."
+/// One message with its day divider above and, in groups, who has read up to it below.
+private struct MessageCell: View, Equatable {
+    let item: MessageItem
+    let isDm: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            if item.showsDay { DayDivider(date: item.message.date) }
+            MessageRow(message: item.message, isDm: isDm, showSender: item.showSender,
+                       repliedTo: item.repliedTo, isRead: item.isRead)
+            if !item.readers.isEmpty { ReadersRow(readers: item.readers) }
         }
     }
+}
 
-    private var composer: some View {
+/// "Alex is typing…" under the last message, while someone is.
+private struct TypingFooter: View {
+    @Environment(AppModel.self) private var model
+    let roomID: String
+    let isDm: Bool
+
+    var body: some View {
+        if let text = model.typingText(roomID: roomID, isDm: isDm) {
+            TypingRow(text: text)
+        }
+    }
+}
+
+/// The message field, with the reply being written and any files waiting to be sent. The draft
+/// lives here so typing redraws only the composer, not the messages above it.
+private struct Composer: View {
+    @Environment(AppModel.self) private var model
+    let roomID: String
+    @Binding var attachments: [Attachment]
+    @State private var draft = ""
+    @FocusState private var focused: Bool
+    @State private var pasteOwner = UUID()
+
+    var body: some View {
         VStack(spacing: 6) {
             if let replyTo = model.replyingTo {
                 HStack {
@@ -259,7 +323,7 @@ struct ChatView: View {
                 TextField("Message", text: $draft, axis: .vertical)
                     .textFieldStyle(.plain)
                     .lineLimit(1...8)
-                    .focused($composerFocused)
+                    .focused($focused)
                     .onSubmit(send)
                     .onChange(of: draft) { _, text in model.composerChanged(text) }
                     .padding(.horizontal, 12)
@@ -273,7 +337,7 @@ struct ChatView: View {
         }
         .padding(12)
         .onAppear {
-            composerFocused = true
+            focused = true
             installPasteMonitor()
         }
         .onDisappear {
@@ -282,10 +346,8 @@ struct ChatView: View {
             attachments.forEach { $0.discard() }
             attachments = []
         }
-        .onChange(of: room.id) {
-            attachments.forEach { $0.discard() }
-            attachments = []
-        }
+        // Reply (from a message's menu) puts the cursor here.
+        .onChange(of: model.composerFocusRequest) { focused = true }
     }
 
     /// Pasting an image or files (⌘V or Edit ▸ Paste) attaches them; text pastes as usual.
@@ -294,7 +356,7 @@ struct ChatView: View {
         PasteInterceptor.shared.setHandler(owner: pasteOwner) { pb in
             guard let found = Attachment.fromPasteboard(pb), !found.isEmpty else { return false }
             attachments.append(contentsOf: found)
-            composerFocused = true
+            focused = true
             return true
         }
     }
@@ -307,7 +369,7 @@ struct ChatView: View {
         attachments = []
         let reply = model.replyingTo?.id
         model.replyingTo = nil
-        let roomID = room.id
+        let roomID = roomID
         Task {
             if files.isEmpty {
                 await model.send(text, replyTo: reply)
@@ -342,15 +404,16 @@ private struct DayDivider: View {
 private struct MessageRow: View {
     @Environment(AppModel.self) private var model
     let message: Message
-    let room: Room
+    let isDm: Bool
     let showSender: Bool
     let repliedTo: Message?
-    let onReply: () -> Void
+    /// Whether someone else has read it (your own messages).
+    let isRead: Bool
 
     var body: some View {
         HStack(alignment: .bottom, spacing: 8) {
             if message.isMine { Spacer(minLength: 60) }
-            if !message.isMine && !room.isDm {
+            if !message.isMine && !isDm {
                 AvatarView(name: message.senderName, path: message.senderAvatar, size: 28)
                     .opacity(showSender ? 1 : 0)
             }
@@ -376,7 +439,10 @@ private struct MessageRow: View {
         }
         .padding(.top, showSender ? 8 : 1)
         .contextMenu {
-            Button("Reply") { onReply() }
+            Button("Reply") {
+                model.replyingTo = message
+                model.composerFocusRequest += 1
+            }
             Menu("React") {
                 ForEach(["👍", "❤️", "😂", "😮", "😢", "🙏"], id: \.self) { e in
                     Button(e) { Task { await model.toggleReaction(message, key: e) } }
@@ -462,7 +528,7 @@ private struct MessageRow: View {
         case "pending": Image(systemName: "clock")
         case "failed": Image(systemName: "exclamationmark.circle.fill").foregroundStyle(.red)
         default:
-            if message.isMine && model.isRead(message) {
+            if isRead {
                 // Two overlapping checks: read by the other side.
                 HStack(spacing: -5) { Image(systemName: "checkmark"); Image(systemName: "checkmark") }
                     .help("Read")
@@ -476,15 +542,33 @@ private struct MessageRow: View {
 struct MediaView: View {
     let media: Media
     let msgtype: String?
+    @State private var loaded: NSImage?
+    /// The file that couldn't be decoded, if any (shown as a file button instead).
+    @State private var failedSource: String?
+
+    private var isImage: Bool { msgtype == "m.image" || msgtype == "m.sticker" }
+    private var source: String? { media.path ?? media.thumb }
+    private var failed: Bool { failedSource != nil && failedSource == source }
 
     var body: some View {
-        if (msgtype == "m.image" || msgtype == "m.sticker"), let img = ImageCache.thumbnail(media.path ?? media.thumb, maxPixels: 640) {
+        if isImage, !failed, let img = picture {
             Image(nsImage: img)
                 .resizable()
                 .scaledToFit()
                 .frame(maxWidth: 320, maxHeight: 320)
                 .clipShape(RoundedRectangle(cornerRadius: 10))
                 .onTapGesture { open() }
+        } else if isImage, !failed, let w = media.width, let h = media.height, w > 0, h > 0 {
+            // The picture's size is known: hold its place while it decodes off the main
+            // thread, so the bubble doesn't change size (and scrolling doesn't wait) when it arrives.
+            RoundedRectangle(cornerRadius: 10)
+                .fill(.quaternary.opacity(0.5))
+                .aspectRatio(CGFloat(w) / CGFloat(h), contentMode: .fit)
+                .frame(maxWidth: 320, maxHeight: 320)
+                .task(id: source) {
+                    loaded = await ImageCache.loadThumbnail(source, maxPixels: 640)
+                    if loaded == nil { failedSource = source }
+                }
         } else {
             Button(action: open) {
                 Label(media.name ?? "File", systemImage: icon).lineLimit(1)
@@ -493,6 +577,14 @@ struct MediaView: View {
             .padding(8)
             .background(RoundedRectangle(cornerRadius: 8).fill(.black.opacity(0.08)))
         }
+    }
+
+    /// The picture if it's ready. Without a known size there's no placeholder that would keep
+    /// the layout steady, so it's decoded right away as before.
+    private var picture: NSImage? {
+        if let img = ImageCache.cachedThumbnail(source, maxPixels: 640) ?? loaded { return img }
+        guard media.width == nil || media.height == nil || media.width == 0 || media.height == 0 else { return nil }
+        return ImageCache.thumbnail(source, maxPixels: 640)
     }
 
     private var icon: String {
@@ -712,12 +804,13 @@ private struct UnresolvedMediaView: View {
     @Environment(AppModel.self) private var model
     let message: Message
     let media: Media
+    @State private var preview: NSImage?
 
     var body: some View {
         let size = mediaSize(media)
         let failed = model.mediaRequests[message.id] == true
         ZStack {
-            if let img = ImageCache.thumbnail(media.path ?? media.thumb, maxPixels: 640) {
+            if let img = ImageCache.cachedThumbnail(media.path ?? media.thumb, maxPixels: 640) ?? preview {
                 Image(nsImage: img).resizable().scaledToFill()
             } else {
                 Color.black
@@ -739,6 +832,9 @@ private struct UnresolvedMediaView: View {
         .frame(width: size.width, height: size.height)
         .clipShape(RoundedRectangle(cornerRadius: 10))
         .onAppear { model.resolveMedia(message.id) }
+        .task(id: media.path ?? media.thumb) {
+            preview = await ImageCache.loadThumbnail(media.path ?? media.thumb, maxPixels: 640)
+        }
     }
 }
 

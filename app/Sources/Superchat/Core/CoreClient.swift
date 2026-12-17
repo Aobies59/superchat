@@ -23,8 +23,8 @@ final class CoreClient: @unchecked Sendable {
         .appendingPathComponent("Superchat", isDirectory: true)
     static var socketPath: String { dataDir.appendingPathComponent("core.sock").path }
 
-    /// Called on an arbitrary thread with the raw JSON of each pushed event's params.
-    var onEvent: ((Data) -> Void)?
+    /// Called on an arbitrary thread with each pushed event, already decoded.
+    var onEvent: ((CoreEvent) -> Void)?
     var onDisconnect: (() -> Void)?
 
     private let lock = NSLock()
@@ -118,39 +118,56 @@ final class CoreClient: @unchecked Sendable {
     private func ingest(_ data: Data) {
         var lines: [Data] = []
         lock.withLock {
+            // Only the newly arrived bytes are searched for line ends: a large reply (the chat
+            // list, a page of messages) comes in many pieces, and searching the whole buffer
+            // again for each piece made reading it slow.
+            var searchFrom = buffer.endIndex
             buffer.append(data)
-            while let nl = buffer.firstIndex(of: 0x0A) {
-                lines.append(buffer.subdata(in: buffer.startIndex..<nl))
-                buffer.removeSubrange(buffer.startIndex...nl)
+            searchFrom = max(buffer.startIndex, searchFrom)
+            var lineStart = buffer.startIndex
+            while let nl = buffer[searchFrom...].firstIndex(of: 0x0A) {
+                lines.append(buffer.subdata(in: lineStart..<nl))
+                lineStart = nl + 1
+                searchFrom = lineStart
+            }
+            if lineStart > buffer.startIndex {
+                buffer = buffer.subdata(in: lineStart..<buffer.endIndex)
             }
         }
         for line in lines { handleLine(line) }
     }
 
+    /// The parts of a line that say what it is. Decoding just these skips building objects
+    /// for the (possibly large) result, which is decoded once, straight into its type, by `call`.
+    private struct Header: Decodable {
+        struct RPCError: Decodable { var message: String? }
+        var id: Int?
+        var method: String?
+        var error: RPCError?
+    }
+
+    private struct EventLine: Decodable { var params: CoreEvent }
+    private struct ResultLine<T: Decodable>: Decodable { var result: T }
+
     private func handleLine(_ line: Data) {
-        guard let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { return }
-        if obj["method"] as? String == "event" {
-            if let params = obj["params"], let data = try? JSONSerialization.data(withJSONObject: params) {
-                onEvent?(data)
+        guard let header = try? Self.decoder.decode(Header.self, from: line) else { return }
+        if header.method == "event" {
+            if let event = try? Self.decoder.decode(EventLine.self, from: line).params {
+                onEvent?(event)
             }
             return
         }
-        guard let reqID = obj["id"] as? Int else { return }
+        guard let reqID = header.id else { return }
         let cont = lock.withLock { pending.removeValue(forKey: reqID) }
         guard let cont else { return }
-        if let err = obj["error"] as? [String: Any] {
-            cont.resume(throwing: CoreError.server(err["message"] as? String ?? "Unknown error"))
+        if let err = header.error {
+            cont.resume(throwing: CoreError.server(err.message ?? "Unknown error"))
             return
         }
-        let result = obj["result"] ?? NSNull()
-        if let data = try? JSONSerialization.data(withJSONObject: result, options: .fragmentsAllowed) {
-            cont.resume(returning: data)
-        } else {
-            cont.resume(throwing: CoreError.badResponse)
-        }
+        cont.resume(returning: line)
     }
 
-    /// Calls a method and returns the raw JSON result.
+    /// Calls a method and returns its whole reply line (the JSON object with the result).
     func callRaw(_ method: String, _ params: [String: Any] = [:]) async throws -> Data {
         try await withCheckedThrowingContinuation { cont in
             let (h, reqID): (FileHandle?, Int) = lock.withLock {
@@ -175,8 +192,8 @@ final class CoreClient: @unchecked Sendable {
     }
 
     func call<T: Decodable>(_ method: String, _ params: [String: Any] = [:], as type: T.Type = T.self) async throws -> T {
-        let data = try await callRaw(method, params)
-        return try CoreClient.decoder.decode(T.self, from: data)
+        let line = try await callRaw(method, params)
+        return try CoreClient.decoder.decode(ResultLine<T>.self, from: line).result
     }
 
     static let decoder: JSONDecoder = {
