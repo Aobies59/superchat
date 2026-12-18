@@ -34,19 +34,21 @@ final class AppModel {
             guard selectedRoomID != oldValue else { return }
             replyingTo = nil
             editing = nil
-            // The previous chat stays on screen until the new one's first page is here, then
-            // both swap at once: no blank frame in between.
-            earlyMessages = []
             stopTyping()
-            Task { await loadMessages() }
+            guard let roomID = selectedRoomID else {
+                shownRoomID = nil
+                return
+            }
+            // A chat whose messages are already here is shown in this same update. Otherwise
+            // the previous chat stays up until its first page arrives: never a blank frame.
+            if store(for: roomID).loaded { show(roomID) }
+            Task { await loadMessages(roomID) }
         }
     }
     /// Who is typing, per chat.
     private(set) var typing: [String: [TypingPerson]] = [:]
     /// When each person's typing indicator expires, by "room|user".
     @ObservationIgnored private var typingUntil: [String: Date] = [:]
-    /// Other members' read positions in the open chat.
-    private(set) var receipts: [ReadReceipt] = []
     private var myTyping: (roomID: String, sentAt: Date)?
     private var myTypingStop: Task<Void, Never>?
     /// The message the composer is replying to, if any.
@@ -59,14 +61,23 @@ final class AppModel {
     }
     /// Bumped to put the cursor in the composer (e.g. after choosing Reply on a message).
     var composerFocusRequest = 0
-    /// The shown chat's messages (the `loadedRoomID` chat, which lags the selection while the
-    /// newly selected chat's first page loads).
-    private(set) var messages: [Message] = []
-    /// The chat on screen: the one whose first page `messages` holds.
-    private(set) var loadedRoomID: String?
-    /// Messages of the selected chat that arrived as events before its first page did.
-    @ObservationIgnored private var earlyMessages: [Message] = []
-    private(set) var hasOlderMessages = true
+    /// The chat on screen. It lags the selection only while a chat that wasn't preloaded
+    /// fetches its first page.
+    private(set) var shownRoomID: String?
+    /// Every chat's loaded messages, kept current by events whether or not it's open.
+    @ObservationIgnored private var stores: [String: ChatStore] = [:]
+    /// Chats whose views stay built (hidden) so switching to them only changes which one is
+    /// visible. Most recently shown first.
+    private(set) var liveRoomIDs: [String] = []
+    /// How many chat views stay built.
+    private static let liveLimit = 8
+    /// How many of the top chats have their messages loaded at launch.
+    private static let preloadCount = 40
+    /// How many of those also get their view built at launch.
+    private static let prebuildCount = 6
+
+    /// The open chat's messages.
+    var messages: [Message] { shownRoomID.map { store(for: $0).messages } ?? [] }
     /// Whether the contact panel is open beside the chat. It stays open across chats.
     var showingContactInfo = UserDefaults.standard.bool(forKey: "showingContactInfo") {
         didSet { UserDefaults.standard.set(showingContactInfo, forKey: "showingContactInfo") }
@@ -169,7 +180,46 @@ final class AppModel {
 
     var selectedRoom: Room? { selectedRoomID.flatMap { roomsByID[$0] } }
     /// The chat on screen. Lags `selectedRoom` for the few milliseconds its first page takes.
-    var shownRoom: Room? { selectedRoomID == nil ? nil : loadedRoomID.flatMap { roomsByID[$0] } }
+    var shownRoom: Room? { shownRoomID.flatMap { roomsByID[$0] } }
+
+    /// A chat's message store, made empty on first use.
+    func store(for roomID: String) -> ChatStore {
+        if let s = stores[roomID] { return s }
+        let s = ChatStore(roomID: roomID)
+        stores[roomID] = s
+        return s
+    }
+
+    /// Puts a chat on screen and keeps its view built.
+    private func show(_ roomID: String) {
+        if shownRoomID != roomID { shownRoomID = roomID }
+        keepLive(roomID, front: true)
+    }
+
+    private func keepLive(_ roomID: String, front: Bool) {
+        var ids = liveRoomIDs
+        if let i = ids.firstIndex(of: roomID) {
+            guard front, i != 0 else { return }
+            ids.remove(at: i)
+        }
+        if front { ids.insert(roomID, at: 0) } else { ids.append(roomID) }
+        if ids.count > Self.liveLimit { ids.removeLast(ids.count - Self.liveLimit) }
+        if ids != liveRoomIDs { liveRoomIDs = ids }
+    }
+
+    /// Loads the top chats' first pages, so opening them needs no fetch, and builds the views of
+    /// the first few in the background, so opening them needs no layout either.
+    private func preload() async {
+        let top = rooms.prefix(Self.preloadCount).map(\.id)
+        for roomID in top where !store(for: roomID).loaded {
+            await fetchFirstPage(roomID)
+        }
+        for roomID in top.prefix(Self.prebuildCount) {
+            // One at a time, in quiet moments: each takes a few frames to lay out.
+            try? await Task.sleep(for: .milliseconds(250))
+            if liveRoomIDs.count < Self.liveLimit { keepLive(roomID, front: false) }
+        }
+    }
 
     func unreadCount(_ filter: InboxFilter) -> Int {
         roomsByID.values.filter { room in
@@ -194,56 +244,46 @@ final class AppModel {
     func refreshRooms() async {
         do {
             let list: [Room] = try await core.call("rooms.list")
+            let first = roomsByID.isEmpty
             roomsByID = Dictionary(uniqueKeysWithValues: list.map { ($0.id, $0) })
+            if first { Task { await preload() } }
         } catch { report(error) }
     }
 
-    func loadMessages() async {
-        guard let roomID = selectedRoomID else {
-            messages = []
-            receipts = []
-            loadedRoomID = nil
-            return
-        }
+    /// Fetches a chat's newest page (and read receipts) and merges it into its store. Opens it if
+    /// it's selected and was waiting for this.
+    func loadMessages(_ roomID: String) async {
+        await fetchFirstPage(roomID)
+        guard selectedRoomID == roomID else { return }
+        if shownRoomID != roomID { show(roomID) }
+        await markRead(roomID)
+    }
+
+    private func fetchFirstPage(_ roomID: String) async {
+        let st = store(for: roomID)
         do {
-            // Messages and read receipts arrive together, so the list is laid out only once.
             async let fetchedReceipts: [ReadReceipt]? = try? core.call("room.receipts", ["room_id": roomID])
             let page: [Message] = try await core.call("messages.list", ["room_id": roomID, "limit": 50])
-            let r = await fetchedReceipts
-            guard selectedRoomID == roomID else { return }
-            if loadedRoomID == roomID {
-                messages = page  // a reload (the timeline was reset)
-            } else {
-                // Keep anything that arrived as an event while the first page was loading.
-                let paged = Set(page.map(\.id))
-                let early = earlyMessages.filter { !paged.contains($0.id) }
-                earlyMessages = []
-                messages = early.isEmpty ? page : (page + early).sorted { ($0.ts, $0.row) < ($1.ts, $1.row) }
-            }
-            hasOlderMessages = page.count == 50
-            receipts = r ?? []
-            loadedRoomID = roomID
-            await markRead(roomID)
+            let r = await fetchedReceipts ?? []
+            st.merge(page: page, pageSize: 50)
+            if st.receipts != r { st.receipts = r }
         } catch {
             report(error)
-            // Show the chat anyway (empty), rather than leaving the previous one up.
-            if selectedRoomID == roomID, loadedRoomID != roomID {
-                messages = []
-                receipts = []
-                loadedRoomID = roomID
-            }
         }
+        if !st.loaded { st.loaded = true }  // shown even if empty, rather than never
     }
 
     func loadOlderMessages() async {
-        guard let roomID = loadedRoomID, roomID == selectedRoomID, let first = messages.first else { return }
+        guard let roomID = shownRoomID else { return }
+        let st = store(for: roomID)
+        guard let first = st.messages.first else { return }
         do {
             let page: [Message] = try await core.call("messages.list", [
                 "room_id": roomID, "limit": 50, "before_ts": first.ts, "before_row": first.row,
             ])
-            guard selectedRoomID == roomID else { return }
-            messages.insert(contentsOf: page, at: 0)
-            hasOlderMessages = page.count == 50
+            let known = Set(st.messages.map(\.id))
+            st.messages.insert(contentsOf: page.filter { !known.contains($0.id) }, at: 0)
+            st.hasOlderMessages = page.count == 50
         } catch { report(error) }
     }
 
@@ -289,16 +329,17 @@ final class AppModel {
 
     /// Sends a message that failed once more.
     func retrySend(_ message: Message) async {
-        if let i = messages.firstIndex(where: { $0.id == message.id }) {
-            messages[i].status = "pending"
-            messages[i].error = nil
+        let st = store(for: message.roomId)
+        if let i = st.messages.firstIndex(where: { $0.id == message.id }) {
+            st.messages[i].status = "pending"
+            st.messages[i].error = nil
         }
         await roomAction("message.retry", ["event_id": message.id])
     }
 
     /// Removes a message that failed to send. It never reached the network.
     func cancelSend(_ message: Message) async {
-        messages.removeAll { $0.id == message.id }
+        store(for: message.roomId).messages.removeAll { $0.id == message.id }
         await roomAction("message.cancel", ["event_id": message.id])
     }
 
@@ -425,6 +466,8 @@ final class AppModel {
             for room in event.rooms ?? [] {
                 if room.deleted == true {
                     roomsByID.removeValue(forKey: room.id)
+                    stores[room.id] = nil
+                    liveRoomIDs.removeAll { $0 == room.id }
                     if selectedRoomID == room.id { selectedRoomID = nil }
                 } else {
                     let current = roomsByID[room.id]
@@ -442,37 +485,24 @@ final class AppModel {
                     if typing[msg.roomId]?.isEmpty == true { typing[msg.roomId] = nil }
                 }
             }
-            guard let roomID = event.roomId, roomID == selectedRoomID else { return }
-            guard loadedRoomID == roomID else {
-                // Its first page is still loading: hold these until it's here.
-                for msg in event.messages ?? [] {
-                    earlyMessages.removeAll { $0.id == msg.id }
-                    earlyMessages.append(msg)
-                }
-                return
-            }
-            var changed = false
-            for msg in event.messages ?? [] {
-                if let i = messages.lastIndex(where: { $0.id == msg.id }) {
-                    if messages[i] != msg { messages[i] = msg }
-                } else {
-                    messages.append(msg)
-                    changed = true
-                }
-            }
-            if changed {
-                // New messages almost always arrive in order, so check before sorting.
-                let inOrder = zip(messages, messages.dropFirst()).allSatisfy { ($0.ts, $0.row) <= ($1.ts, $1.row) }
-                if !inOrder { messages.sort { ($0.ts, $0.row) < ($1.ts, $1.row) } }
+            guard let roomID = event.roomId, let st = stores[roomID] else { return }
+            // Every chat with a store is kept current, open or not, so it opens up to date.
+            if st.apply(event.messages ?? []), roomID == selectedRoomID, isLookingAt(roomID) {
                 // Only counts as read if the window is in front; otherwise it waits until it is.
-                if isLookingAt(roomID) { Task { await markRead(roomID) } }
+                Task { await markRead(roomID) }
             }
         case "typing":
             if let roomID = event.roomId, let t = event.typing { updateTyping(t, in: roomID) }
         case "receipts":
-            if let roomID = event.roomId, roomID == selectedRoomID, roomID == loadedRoomID { receipts = event.receipts ?? [] }
+            if let roomID = event.roomId, let st = stores[roomID] {
+                let r = event.receipts ?? []
+                if st.receipts != r { st.receipts = r }
+            }
         case "timeline_reset":
-            if event.roomId == selectedRoomID { Task { await loadMessages() } }
+            if let roomID = event.roomId, let st = stores[roomID] {
+                st.messages = []  // the old timeline is gone; the new page replaces it
+                Task { await fetchFirstPage(roomID) }
+            }
         case "networks":
             if let nets = event.networks { networks = nets }
         case "sync":
@@ -561,5 +591,63 @@ extension AppModel {
 
     private func sendTyping(_ on: Bool, in roomID: String) {
         Task { _ = try? await core.callRaw("room.typing", ["room_id": roomID, "typing": on]) }
+    }
+}
+
+/// One chat's loaded messages and read receipts. Observed on its own, so a change in one chat
+/// only redraws that chat's view.
+@MainActor
+@Observable
+final class ChatStore {
+    let roomID: String
+    var messages: [Message] = []
+    /// Other members' read positions.
+    var receipts: [ReadReceipt] = []
+    var hasOlderMessages = true
+    /// Whether its first page has been fetched.
+    var loaded = false
+
+    init(roomID: String) { self.roomID = roomID }
+
+    /// Merges a fresh newest page: keeps earlier pages loaded before it, and anything newer that
+    /// arrived as an event (or is still sending) that the page doesn't have yet.
+    func merge(page: [Message], pageSize: Int) {
+        let paged = Set(page.map(\.id))
+        let start = page.first.map { ($0.ts, $0.row) }
+        var older: [Message] = []
+        var extra: [Message] = []
+        for m in messages where !paged.contains(m.id) {
+            if let start, (m.ts, m.row) < start { older.append(m) } else { extra.append(m) }
+        }
+        var merged = older + page
+        if !extra.isEmpty {
+            merged += extra
+            merged.sort { ($0.ts, $0.row) < ($1.ts, $1.row) }
+        }
+        if merged != messages { messages = merged }
+        if older.isEmpty {
+            let more = page.count == pageSize
+            if more != hasOlderMessages { hasOlderMessages = more }
+        }
+    }
+
+    /// Applies messages from a live event. Returns whether any were new.
+    @discardableResult
+    func apply(_ incoming: [Message]) -> Bool {
+        var changed = false
+        for msg in incoming {
+            if let i = messages.lastIndex(where: { $0.id == msg.id }) {
+                if messages[i] != msg { messages[i] = msg }
+            } else {
+                messages.append(msg)
+                changed = true
+            }
+        }
+        if changed {
+            // New messages almost always arrive in order, so check before sorting.
+            let inOrder = zip(messages, messages.dropFirst()).allSatisfy { ($0.ts, $0.row) <= ($1.ts, $1.row) }
+            if !inOrder { messages.sort { ($0.ts, $0.row) < ($1.ts, $1.row) } }
+        }
+        return changed
     }
 }

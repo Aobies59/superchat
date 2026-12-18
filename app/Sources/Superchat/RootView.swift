@@ -48,12 +48,28 @@ struct RootView: View {
                         }
                         .navigationSplitViewColumnWidth(min: 280, ideal: 340, max: 460)
                 } detail: {
-                    if let room = model.shownRoom {
-                        ChatView(room: room).id(room.id)
-                            .modifier(ChatChrome(room: room))
-                    } else {
-                        ContentUnavailableView("Select a chat", systemImage: "text.bubble")
+                    // Recent chats stay built, stacked and hidden; switching only changes which
+                    // one is visible, so it shows in the same frame as the click. Stable order
+                    // (by id), so switching never moves views around.
+                    ZStack {
+                        ForEach(model.liveRoomIDs.sorted(), id: \.self) { roomID in
+                            if let room = model.roomsByID[roomID] {
+                                let active = roomID == model.shownRoomID
+                                ChatView(room: room, store: model.store(for: roomID), isActive: active)
+                                    .opacity(active ? 1 : 0)
+                                    .allowsHitTesting(active)
+                                    .accessibilityHidden(!active)
+                                    .zIndex(active ? 1 : 0)
+                            }
+                        }
+                        if model.shownRoom == nil {
+                            ContentUnavailableView("Select a chat", systemImage: "text.bubble")
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .background(.background)
+                                .zIndex(2)
+                        }
                     }
+                    .modifier(ChatChrome(room: model.shownRoom))
                 }
             }
         }
@@ -221,6 +237,9 @@ private struct ChatList: View {
                         ForEach(others) { room in chatRow(room) }
                     }
                     .listStyle(.inset)
+                    // Clicking a chat never puts the keyboard in the list: the composer takes it.
+                    // Otherwise the selection shows blue (list focused) for a moment, then grey.
+                    .focusable(false)
                     // A new search or tab starts at the top, not where the old list was scrolled.
                     .onChange(of: model.searchText) { scrollToTop(proxy) }
                     .onChange(of: model.filter) { scrollToTop(proxy) }

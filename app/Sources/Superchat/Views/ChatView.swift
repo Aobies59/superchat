@@ -10,6 +10,10 @@ import UniformTypeIdentifiers
 struct ChatView: View {
     @Environment(AppModel.self) private var model
     let room: Room
+    let store: ChatStore
+    /// Whether this is the chat on screen. Recent chats stay built but hidden, so switching to
+    /// one only flips this.
+    let isActive: Bool
     /// Images and files pasted or dropped, waiting to be sent.
     @State private var attachments: [Attachment] = []
 
@@ -26,7 +30,7 @@ struct ChatView: View {
         ZStack(alignment: .trailing) {
             chat
                 .padding(.trailing, panelReserved ? Self.panelWidth : 0)
-            if panelShown {
+            if panelShown && isActive {
                 HStack(spacing: 0) {
                     Divider()
                     ContactPanel(room: room)
@@ -43,7 +47,19 @@ struct ChatView: View {
             panelShown = model.showingContactInfo
             panelReserved = model.showingContactInfo
         }
+        .onChange(of: isActive) { _, active in
+            // A hidden chat takes on the panel's state at once when it comes back.
+            if active {
+                panelShown = model.showingContactInfo
+                panelReserved = model.showingContactInfo
+            }
+        }
         .onChange(of: model.showingContactInfo) { _, show in
+            guard isActive else {
+                panelShown = show
+                panelReserved = show
+                return
+            }
             if show {
                 withAnimation(.snappy(duration: 0.25)) {
                     panelShown = true
@@ -62,13 +78,13 @@ struct ChatView: View {
         VStack(spacing: 0) {
             // Only shown once its first page is here (see AppModel.shownRoom), so the list is
             // drawn once, already at the bottom.
-            MessageList(roomID: room.id, isDm: room.isDm)
+            MessageList(roomID: room.id, isDm: room.isDm, store: store, isActive: isActive)
             if let problem = accountProblem {
                 AccountProblemBanner(network: room.network, networkName: model.network(room.network)?.name ?? room.network,
                                      message: problem)
             }
             Divider()
-            Composer(roomID: room.id, attachments: $attachments)
+            Composer(roomID: room.id, attachments: $attachments, isActive: isActive)
         }
         .onDrop(of: [.fileURL, .data], isTargeted: nil) { providers in
             Attachment.fromDrop(providers) { attachments.append(contentsOf: $0) }
@@ -90,28 +106,32 @@ struct ChatView: View {
 /// chats updates them in place: rebuilding the window's toolbar on every switch was slow.
 struct ChatChrome: ViewModifier {
     @Environment(AppModel.self) private var model
-    let room: Room
+    /// The chat on screen, if any.
+    let room: Room?
 
     func body(content: Content) -> some View {
         content
-            .navigationTitle(room.name)
-            .navigationSubtitle(model.network(room.network)?.name ?? room.network)
+            .navigationTitle(room?.name ?? "")
+            .navigationSubtitle(room.map { model.network($0.network)?.name ?? $0.network } ?? "")
             .toolbar {
-                // Keeps the info button at the window's right edge (the sidebar button before it
-                // would otherwise pull it to the left).
-                if #available(macOS 26, *) { ToolbarSpacer(.flexible) }
-                ToolbarItem(placement: .primaryAction) {
-                    Button {
-                        model.showingContactInfo.toggle()
-                    } label: {
-                        Label(room.isDm ? "Contact Info" : "Chat Info", systemImage: "info.circle")
+                if let room {
+                    // Keeps the info button at the window's right edge (the sidebar button
+                    // before it would otherwise pull it to the left).
+                    if #available(macOS 26, *) { ToolbarSpacer(.flexible) }
+                    ToolbarItem(placement: .primaryAction) {
+                        Button {
+                            model.showingContactInfo.toggle()
+                        } label: {
+                            Label(room.isDm ? "Contact Info" : "Chat Info", systemImage: "info.circle")
+                        }
+                        .help(room.isDm ? "Show contact info, media, files and links" : "Show chat info, media, files and links")
+                        .keyboardShortcut("i", modifiers: [.command])
                     }
-                    .help(room.isDm ? "Show contact info, media, files and links" : "Show chat info, media, files and links")
-                    .keyboardShortcut("i", modifiers: [.command])
                 }
             }
     }
 }
+
 
 /// What one message row shows, worked out once per list update so each row is a plain value
 /// and SwiftUI can skip redrawing rows that didn't change.
@@ -130,6 +150,8 @@ private struct MessageList: View {
     @Environment(AppModel.self) private var model
     let roomID: String
     let isDm: Bool
+    let store: ChatStore
+    let isActive: Bool
     /// Whether you're scrolled far enough up to show the scroll-to-bottom button. Only this
     /// flag is kept, not the scroll offset itself: state that changes on every scrolled frame
     /// would rebuild the whole message list on every frame and make scrolling stutter.
@@ -157,7 +179,7 @@ private struct MessageList: View {
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 2) {
-                if model.hasOlderMessages && !model.messages.isEmpty {
+                if store.hasOlderMessages && !store.messages.isEmpty {
                     Button("Load earlier messages") { Task { await model.loadOlderMessages() } }
                         .buttonStyle(.link)
                         .frame(maxWidth: .infinity)
@@ -208,9 +230,16 @@ private struct MessageList: View {
                 followBottom()
             }
         }
-        .onChange(of: model.messages.last?.id) { old, last in
+        .onChange(of: isActive) { _, active in
+            // Coming back to a chat opens it at the newest message, like opening it fresh.
+            guard active else { return }
+            unseenCount = 0
+            stickToBottom = true
+            scrollPosition.scrollTo(edge: .bottom)
+        }
+        .onChange(of: store.messages.last?.id) { old, last in
             guard last != nil, old != nil else { return }
-            if model.messages.last?.isMine == true {
+            if store.messages.last?.isMine == true {
                 // Sending always brings you back down.
                 if !stickToBottom {
                     stickToBottom = true
@@ -242,8 +271,8 @@ private struct MessageList: View {
 
     /// The rows to show, worked out in one pass over the messages.
     private var items: [MessageItem] {
-        let messages = model.messages
-        let receipts = model.receipts
+        let messages = store.messages
+        let receipts = store.receipts
         var byID: [String: Message] = [:]
         byID.reserveCapacity(messages.count)
         for m in messages where byID[m.id] == nil { byID[m.id] = m }
@@ -350,13 +379,14 @@ private struct Composer: View {
     @Environment(AppModel.self) private var model
     let roomID: String
     @Binding var attachments: [Attachment]
+    let isActive: Bool
     @State private var draft = ""
     @FocusState private var focused: Bool
     @State private var pasteOwner = UUID()
 
     var body: some View {
         VStack(spacing: 6) {
-            if let editing = model.editing {
+            if isActive, let editing = model.editing {
                 HStack {
                     Rectangle().fill(Color.accentColor).frame(width: 3)
                     VStack(alignment: .leading) {
@@ -369,7 +399,7 @@ private struct Composer: View {
                 }
                 .frame(height: 32)
             }
-            if let replyTo = model.replyingTo {
+            if isActive, let replyTo = model.replyingTo {
                 HStack {
                     Rectangle().fill(Color.accentColor).frame(width: 3)
                     VStack(alignment: .leading) {
@@ -404,30 +434,45 @@ private struct Composer: View {
                 Button(action: send) { Image(systemName: "arrow.up.circle.fill").font(.system(size: 26)) }
                     .buttonStyle(.borderless)
                     .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && attachments.isEmpty)
-                    .keyboardShortcut(.return, modifiers: [])
+                    .keyboardShortcut(isActive ? KeyboardShortcut(.return, modifiers: []) : nil)
             }
         }
         .padding(12)
         .onAppear {
-            focused = true
-            installPasteMonitor()
+            if isActive { activate() }
         }
         .onDisappear {
-            AudioPlayback.shared.stop()  // closing the chat stops its voice note
+            if isActive { AudioPlayback.shared.stop() }  // closing the chat stops its voice note
             PasteInterceptor.shared.clearHandler(owner: pasteOwner)
             attachments.forEach { $0.discard() }
             attachments = []
         }
+        .onChange(of: isActive) { _, active in
+            if active {
+                activate()
+            } else {
+                // Leaving the chat stops its voice note; the draft and attachments stay.
+                AudioPlayback.shared.stop()
+                focused = false
+                PasteInterceptor.shared.clearHandler(owner: pasteOwner)
+            }
+        }
         // Reply (from a message's menu) puts the cursor here.
-        .onChange(of: model.composerFocusRequest) { focused = true }
+        .onChange(of: model.composerFocusRequest) { if isActive { focused = true } }
         // Editing puts the message's text in the field; leaving edit mode clears it.
         .onChange(of: model.editing?.id) { old, new in
+            guard isActive else { return }
             if let editing = model.editing {
                 draft = editing.body
             } else if old != nil, new == nil {
                 draft = ""
             }
         }
+    }
+
+    private func activate() {
+        focused = true
+        installPasteMonitor()
     }
 
     /// Pasting an image or files (⌘V or Edit ▸ Paste) attaches them; text pastes as usual.
@@ -802,6 +847,7 @@ private func mediaSize(_ media: Media) -> CGSize {
 private struct VideoView: View {
     let media: Media
     @State private var playback: Playback?
+    @Environment(AppModel.self) private var model
     @State private var poster: NSImage?
 
     var body: some View {
@@ -828,6 +874,13 @@ private struct VideoView: View {
         .onTapGesture { if playback == nil { togglePlay() } }
         .task(id: media.path) { poster = await Self.firstFrame(media) }
         .onDisappear {
+            playback?.stop()
+            playback = nil
+        }
+        // Switching chats stops it (the chat it's in stays built, hidden). Read here rather than
+        // passed down through the environment: a changed environment value reaches every
+        // message's text view, which made each switch slow.
+        .onChange(of: model.shownRoomID) {
             playback?.stop()
             playback = nil
         }
